@@ -1,0 +1,308 @@
+import DocumentCore
+import Foundation
+import NativeDocumentIO
+import AudioEngine
+import ImageEngine
+import TextEngine
+
+public struct ImportedNotebook:Sendable {
+    public let notebook:Notebook
+    public let originalID:UUID
+    public let version:UUID?
+}
+
+extension NotebookStore {
+    public nonisolated func importNative(_ url: URL, folder: UUID? = nil, copyIfPresent: Bool = false, copyTitle:String? = nil,
+                                         inspectPDF: @escaping @Sendable (URL) throws -> [NotePage]) async throws -> Notebook {
+        try await receiveNative(url,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,
+                                incomingLabel:nil,delivery:nil,allowsVersion:nil,inspectPDF:inspectPDF).notebook
+    }
+
+    public nonisolated func importFileVersion(_ url:URL,folder:UUID? = nil,delivery:Delivery? = nil,
+        allowsVersion:(@Sendable (URL)throws->Bool)? = nil,
+        inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> ImportedNotebook {
+        try await receiveNative(url,folder:folder,copyIfPresent:true,copyTitle:nil,
+            incomingLabel:String(localized: "从文件导入 · ")+(delivery?.title ?? url.deletingPathExtension().lastPathComponent),delivery:delivery,allowsVersion:allowsVersion,inspectPDF:inspectPDF)
+    }
+
+    private nonisolated func receiveNative(_ url:URL,folder:UUID?,copyIfPresent:Bool,copyTitle:String?,incomingLabel:String?,delivery:Delivery?,
+        allowsVersion:(@Sendable (URL)throws->Bool)?,inspectPDF:@escaping @Sendable (URL)throws->[NotePage]) async throws -> ImportedNotebook {
+        try Task.checkCancellation()
+        let task = Task.detached {
+            try Task.checkCancellation()
+            let directory = try NativePackage.directory()
+            defer { try? FileManager.default.removeItem(at:directory) }
+            let manifest = try Self.readSelectedFile(url) { file in
+                if let delivery,try Self.hash(file) != delivery.hash { throw NoteError.invalid("分享笔记原件校验失败") }
+                return try NativePackage.unpack(file,in:directory)
+            }
+            let note = manifest.document
+            let pages = note.pages
+            guard !note.title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  Set(pages.map(\.id)).count == pages.count,
+                  manifest.entries.filter({ $0.kind == .page }).map(\.key) == pages.map(\.id.uuidString) else {
+                throw NativePackage.invalid
+            }
+            var versionLabel = incomingLabel
+            var sources = [String:[NotePage]](), images = [String:ImageResource]()
+            var audioResources = [String:AudioResource]()
+            for (index,entry) in manifest.entries.enumerated() {
+                try Task.checkCancellation()
+                let file = directory.appendingPathComponent(String(index))
+                switch entry.kind {
+                case .pdf:
+                    sources[entry.key] = try inspectPDF(file)
+                    if versionLabel != nil,try allowsVersion?(file) != true { versionLabel = nil }
+                case .image: images[entry.key] = try ImageSource(file).resource
+                case .audio: audioResources[entry.key] = try AudioSource.inspect(file)
+                case .page: break
+                }
+            }
+            let clips = manifest.audio ?? [], cues = manifest.cues ?? []
+            guard manifest.version >= 6 || (clips.isEmpty && cues.isEmpty && audioResources.isEmpty),
+                  Set(clips.map { $0.resource.hash }) == Set(audioResources.keys),
+                  Set(clips.map(\.id)).count == clips.count, Set(cues.map(\.id)).count == cues.count,
+                  clips.allSatisfy({ audioResources[$0.resource.hash] == $0.resource && !$0.name.isEmpty }) else { throw NativePackage.invalid }
+            let clipByID = Dictionary(uniqueKeysWithValues:clips.map { ($0.id,$0) }), pageIDs = Set(pages.map(\.id))
+            for cue in cues {
+                guard let clip = clipByID[cue.time.clip], (0...clip.resource.durationMS).contains(cue.time.offsetMS),
+                      pageIDs.contains(cue.page) else { throw NativePackage.invalid }
+            }
+            var required = Set(pages.compactMap(note.hash(for:)))
+            if let primary = note.sourceHash { required.insert(primary) }
+            guard required == Set(sources.keys) else { throw NativePackage.invalid }
+            var bookmarkIDs = Set<UUID>()
+            for page in pages {
+                try Task.checkCancellation()
+                for bookmark in page.bookmarks ?? [] {
+                    guard manifest.version >= 8,bookmarkIDs.insert(bookmark.id).inserted else { throw NativePackage.invalid }
+                    try bookmark.validate(on:page)
+                }
+                let mapping = try PageMapping(crop:page.mapping.crop,rotation:page.mapping.rotation)
+                guard mapping == page.mapping else { throw NativePackage.invalid }
+                if let original = page.originalMapping {
+                    guard manifest.version >= 4, original.crop.isFiniteRectangle,
+                          (original.crop == mapping.crop || page.retainedCrop != nil),
+                          [0,90,180,270].contains(original.rotation), original != mapping else { throw NativePackage.invalid }
+                }
+                if let extent = page.retainedCrop {
+                    guard manifest.version >= 9,extent.isFiniteRectangle,extent.contains(mapping.crop),
+                          extent.contains(page.physicalMapping.crop) else { throw NativePackage.invalid }
+                }
+                if let index = page.sourceIndex {
+                    guard let hash = note.hash(for:page), let source = sources[hash], source.indices.contains(index),
+                          source[index].mapping == page.physicalMapping else { throw NativePackage.invalid }
+                } else if page.assetHash != nil { throw NativePackage.invalid }
+            }
+            return try await self.installNative(manifest,from:directory,images:images,folder:folder,copyIfPresent:copyIfPresent,copyTitle:copyTitle,incomingLabel:versionLabel,delivery:delivery)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func installNative(_ manifest: NativePackage.Manifest, from directory: URL, images: [String:ImageResource], folder: UUID?, copyIfPresent: Bool, copyTitle:String?,incomingLabel:String?,delivery:Delivery?) throws -> ImportedNotebook {
+        try Task.checkCancellation()
+        let source = manifest.document
+        var createdFiles = [URL]()
+        return try db.transaction {
+            do {
+                if let prior = try delivered(delivery) { return ImportedNotebook(notebook:prior,originalID:source.id,version:nil) }
+                let exists = try !db.query("SELECT 1 FROM docs WHERE id=?",[.text(source.id.uuidString)],read:{ _ in true }).isEmpty
+                guard !exists || copyIfPresent else { throw NoteError.invalid("资料库已包含同一身份的笔记本") }
+                if let copyTitle {
+                    guard exists,copyIfPresent,!copyTitle.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!copyTitle.contains("\0") else {
+                        throw NoteError.invalid("恢复副本的来源或名称无效")
+                    }
+                }
+                // Trashed originals remain in the bin. Their incoming copies open normally.
+                let compare = try incomingLabel != nil && exists && !db.query("SELECT 1 FROM library WHERE doc=? AND trashed=0",
+                    [.text(source.id.uuidString)],read:{ _ in true }).isEmpty
+                var different = false
+                if compare {
+                    let local = try notebook(source.id)
+                    let clips = try audioClips(in:source.id)
+                    let cues = try clips.flatMap { try audioCues(for:$0.id) }
+                    let labels = try tags(for:source.id)
+                    different = local != source || clips != (manifest.audio ?? []) ||
+                        cues != (manifest.cues ?? []) || Set(labels) != Set(manifest.tags ?? [])
+                }
+                var identities = NativeIdentities(copy:exists,copyTitle:copyTitle)
+                guard source.contents == nil || manifest.version >= 10 else { throw NativePackage.invalid }
+                try source.contents?.validate()
+                let pageIDs = Set(source.pages.map(\.id))
+                guard source.contents?.headings.allSatisfy({ $0.pageID.map(pageIDs.contains) ?? true }) ?? true else { throw NativePackage.invalid }
+                let note = identities.document(source)
+                try insert(note,folder:folder)
+                if let tags = manifest.tags {
+                    guard manifest.version >= 7,Set(tags.map(LibraryTag.key)).count == tags.count else { throw NativePackage.invalid }
+                    for title in tags { try insertTag(title,into:note.id) }
+                }
+                for (index,entry) in manifest.entries.enumerated() where entry.kind != .page {
+                    let file = directory.appendingPathComponent(String(index))
+                    let target: URL
+                    switch entry.kind {
+                    case .pdf: target = asset(entry.key)
+                    case .image: target = imageURL(entry.key)
+                    case .audio: target = audioURL(entry.key)
+                    case .page: throw NativePackage.invalid
+                    }
+                    if FileManager.default.fileExists(atPath:target.path) {
+                        guard try Self.hash(target)==entry.key else { throw NoteError.invalid("库中同名原件的哈希不符") }
+                    } else {
+                        try FileManager.default.moveItem(at:file,to:target)
+                        createdFiles.append(target)
+                    }
+                    if entry.kind == .pdf {
+                        try db.run("INSERT INTO document_assets(doc,hash) VALUES(?,?)",[.text(note.id.uuidString),.text(entry.key)])
+                    } else if entry.kind == .audio {
+                        try db.run("INSERT OR IGNORE INTO audio_resources(hash) VALUES(?)",[.text(entry.key)])
+                    } else if let resource = images[entry.key] {
+                        try db.run("INSERT OR IGNORE INTO image_resources(hash,width,height) VALUES(?,?,?)",[
+                            .text(entry.key),.int(Int64(resource.pixelWidth)),.int(Int64(resource.pixelHeight))])
+                    }
+                }
+                var ids = Set(note.pages.map(\.id)), usedImages = Set<String>(), pageIndex = 0
+                for (index,entry) in manifest.entries.enumerated() where entry.kind == .page {
+                    try Task.checkCancellation()
+                    let file = directory.appendingPathComponent(String(index))
+                    let stored = try decoder.decode(CommittedPage.self,from:Data(contentsOf:file,options:.mappedIfSafe))
+                    let page = note.pages[pageIndex]
+                    guard stored.page == source.pages[pageIndex] else { throw NativePackage.invalid }
+                    guard (manifest.version >= 2 || !stored.hasRotatedObjects), (manifest.version >= 3 || stored.lockedRefs?.isEmpty != false) else { throw NativePackage.invalid }
+                    guard manifest.version >= 11 || stored.textBoxes.allSatisfy({ $0.styleRuns == nil }) else { throw NativePackage.invalid }
+                    guard manifest.version >= 12 || stored.textBoxes.allSatisfy({ $0.layoutVersion != 4 }) else { throw NativePackage.invalid }
+                    guard manifest.supportsColors(of:stored) else { throw NativePackage.invalid }
+                    let links = stored.objectLinks
+                    guard manifest.version >= 5 || links.isEmpty else { throw NativePackage.invalid }
+                    for link in links { try link.validate() }
+                    if compare && !different { different = try committedPage(stored.page) != stored }
+                    let record = identities.content(stored,for:page)
+                    pageIndex += 1
+                    let newIDs = record.strokes.map(\.id)+record.shapes.map(\.id)+record.textBoxes.map(\.id)+record.images.map(\.id)
+                    guard record.page == page, newIDs.allSatisfy({ ids.insert($0).inserted }),
+                          Set(record.layerOrder).count == record.layerOrder.count else { throw NativePackage.invalid }
+                    for ink in record.strokes {
+                        try Self.validateNativeInk(ink)
+                        try db.run("INSERT INTO strokes(id,page,payload) VALUES(?,?,?)",[
+                            .text(ink.id.uuidString),.text(page.id.uuidString),.blob(try encoder.encode(ink))])
+                    }
+                    let bounds = page.mapping.canonical(page.retainedCrop ?? page.mapping.crop)
+                    for shape in record.shapes {
+                        try shape.validate(in:bounds)
+                        try insertShape(shape,on:page.id)
+                    }
+                    for box in record.textBoxes {
+                        let f = box.frame
+                        let layout = try TextBoxLayout(box)
+                        guard box.supportedLayout, f.isFiniteRectangle, (layout.substitutedFont || abs(f.height-layout.height) <= 1e-8*max(1,layout.height)), box.rotation?.isFinite != false,
+                              f.rotatedBounds(box.rotation).fits(bounds) else { throw NativePackage.invalid }
+                        try insertText(box,on:page.id)
+                    }
+                    for image in record.images {
+                        guard images[image.resource.hash] == image.resource else { throw NativePackage.invalid }
+                        try validateImage(image,on:page.mapping,retainedBounds:bounds)
+                        try insertImage(image,on:page.id)
+                        usedImages.insert(image.resource.hash)
+                    }
+                    if !record.layerOrder.isEmpty { try setLayerSlots(record.layerOrder,on:page.id) }
+                    if let locks = record.lockedRefs {
+                        let objects = PageContent(strokes:record.strokes,textBoxes:record.textBoxes,images:record.images,shapes:record.shapes).objects
+                        guard locks.isSubset(of:Set(objects.map(\.ref))) else { throw NativePackage.invalid }
+                        try setObjectLocks(locks,on:page.id)
+                    }
+                }
+                for clip in manifest.audio ?? [] {
+                    try insertClip(DocumentAudio(id:identities.id(clip.id),name:clip.name,resource:clip.resource),in:note.id)
+                }
+                for cue in manifest.cues ?? [] {
+                    let target = AudioStamp(clip:identities.id(cue.time.clip),offsetMS:cue.time.offsetMS)
+                    try insertCue(AudioCue(id:identities.id(cue.id),page:identities.id(cue.page),stroke:cue.stroke.map { identities.id($0) },time:target))
+                }
+                guard usedImages == Set(images.keys) else { throw NativePackage.invalid }
+                try db.run("UPDATE docs SET revision=? WHERE id=?",[.int(Int64(manifest.revision)),.text(note.id.uuidString)])
+                var version:UUID?
+                if different,let incomingLabel {
+                    var pages = [String]()
+                    var assets = [String:Set<String>]()
+                    for (index,entry) in manifest.entries.enumerated() {
+                        switch entry.kind {
+                        case .page:
+                            let data = try Data(contentsOf:directory.appendingPathComponent(String(index)),options:.mappedIfSafe)
+                            pages.append(try retainVersionPage(data))
+                        default: assets[entry.kind.rawValue,default:[]].insert(entry.key)
+                        }
+                    }
+                    version = try recordVersion(source,revision:manifest.revision,audio:manifest.audio ?? [],cues:manifest.cues ?? [],
+                        tags:manifest.tags ?? [],pageHashes:pages,name:incomingLabel,assets:assets)
+                }
+                try Task.checkCancellation()
+                try recordDelivery(delivery,for:note)
+                return ImportedNotebook(notebook:note,originalID:source.id,version:version)
+            } catch {
+                // The write transaction still excludes competing vault installers.
+                for url in createdFiles { try FileManager.default.removeItem(at:url) }
+                throw error
+            }
+        }
+    }
+
+    private static func validateNativeInk(_ ink: Stroke) throws {
+        let scale = ink.uniformScale ?? 1
+        func finite(_ p: Point) -> Bool { p.x.isFinite && p.y.isFinite }
+        guard ink.brush.isValid, ink.rotation?.isFinite != false, scale.isFinite, scale > 0, ink.center.allSatisfy(finite),
+              ink.placedContours.allSatisfy({ $0.count >= 3 && $0.allSatisfy(finite) }) else { throw NativePackage.invalid }
+        var time = 0.0
+        for sample in ink.raw {
+            guard finite(sample.point), sample.seconds.isFinite, sample.seconds >= time,
+                  sample.pressure.map({ (0...1).contains($0) }) ?? true,
+                  sample.azimuth?.isFinite != false, sample.altitude?.isFinite != false else { throw NativePackage.invalid }
+            time = sample.seconds
+        }
+    }
+}
+
+/// A collision imports an independent copy when requested. Remap layer tombstones and
+/// erased ancestor IDs too, so related fragments retain their provenance within the copy.
+private struct NativeIdentities {
+    let copy: Bool
+    private var pagesByID = [UUID:UUID]()
+    private var assigned = [UUID:UUID]()
+    let copyTitle:String?
+    init(copy: Bool,copyTitle:String?) { self.copy = copy; self.copyTitle = copyTitle }
+
+    mutating func id(_ old: UUID) -> UUID {
+        if !copy { return old }
+        if let saved = assigned[old] { return saved }
+        let next = UUID()
+        assigned[old] = next
+        return next
+    }
+
+    mutating func document(_ source: Notebook) -> Notebook {
+        guard copy else { return source }
+        let pages = source.pages.map { page in
+            NotePage(id:id(page.id),mapping:page.mapping,sourceIndex:page.sourceIndex,
+                     hasSourceAnnotations:page.hasSourceAnnotations,template:page.template,assetHash:page.assetHash,originalMapping:page.originalMapping,retainedCrop:page.retainedCrop).withBookmarks((page.bookmarks ?? []).map { $0.withID(id($0.id)) })
+        }
+        pagesByID = Dictionary(uniqueKeysWithValues:zip(source.pages.map(\.id),pages.map(\.id)))
+        return Notebook(id:id(source.id),title:copyTitle ?? (source.title+String(localized: "（导入副本）")),sourceHash:source.sourceHash,pages:pages,coverPageID:source.coverPageID.flatMap { pagesByID[$0] },contents:source.contents?.projected(onto:Set(pagesByID.keys),remapping:pagesByID))
+    }
+
+    mutating func content(_ source: CommittedPage, for page: NotePage) -> CommittedPage {
+        guard copy else { return source }
+        let strokes = source.strokes.map { stroke in
+            Stroke(id:id(stroke.id),raw:stroke.raw,center:stroke.center,outline:stroke.outline,brush:stroke.brush,
+                   fragmentOf:stroke.fragmentOf.map { id($0) },additionalContours:stroke.additionalContours,link:stroke.link?.remapped(using:pagesByID),highlightedText:stroke.highlightedText,highlightGlyphs:stroke.highlightGlyphs)
+                .withPlacement(of:stroke).recolored(stroke.inkColor ?? .graphite)
+        }
+        let shapes = source.shapes.map { PageShape(id:id($0.id),kind:$0.kind,start:$0.start,end:$0.end,color:$0.color,lineWidth:$0.lineWidth,rotation:$0.rotation,link:$0.link?.remapped(using:pagesByID)) }
+        let images = source.images.map { PageImage(id:id($0.id),resource:$0.resource,frame:$0.frame,rotation:$0.rotation,link:$0.link?.remapped(using:pagesByID)) }
+        let boxes = source.textBoxes.map { TextBox(id:id($0.id),text:$0.text,frame:$0.frame,layoutVersion:$0.layoutVersion,originalLayoutWidth:$0.originalLayoutWidth,inkColor:$0.inkColor,rotation:$0.rotation,link:$0.link?.remapped(using:pagesByID),styleRuns:$0.styleRuns) }
+        let order = source.layerOrder.map { LayerRef($0.kind,id($0.id)) }
+        let locks = Set((source.lockedRefs ?? []).map { LayerRef($0.kind,id($0.id)) })
+        return CommittedPage(page:page,strokes:strokes,textBoxes:boxes,images:images,shapes:shapes,layerOrder:order,lockedRefs:locks)
+    }
+}

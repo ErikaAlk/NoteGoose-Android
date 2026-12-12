@@ -1,0 +1,85 @@
+import DocumentCore
+import Foundation
+
+/// A length-delimited, uncompressed document stream. External bytes never determine a filesystem path.
+package enum NativePackage {
+    package enum Kind: String, Codable { case page, pdf, image, audio }
+    package struct Entry: Codable {
+        package let kind: Kind
+        package let key, sha256: String
+        package let size: Int
+
+        package init(kind: Kind, key: String, sha256: String, size: Int) {
+            self.kind = kind
+            self.key = key
+            self.sha256 = sha256
+            self.size = size
+        }
+    }
+    package struct Manifest: Codable {
+        package var version: Int
+        package let document: Notebook
+        package var revision: Int
+        package var entries: [Entry]
+        package var audio: [DocumentAudio]? = nil
+        package var tags: [String]? = nil
+        package var cues: [AudioCue]? = nil
+        package var fileWriter: UUID? = nil
+        package var readingPosition: ReadingPosition? = nil
+
+        package func supportsColors(of page:CommittedPage) -> Bool {
+            version >= NativePackage.customColorVersion || !NativePackage.hasCustomColors(page)
+        }
+
+        package init(version: Int, document: Notebook, revision: Int, entries: [Entry],
+                     audio: [DocumentAudio]?, tags: [String]?, cues: [AudioCue]?) {
+            self.version = version
+            self.document = document
+            self.revision = revision
+            self.entries = entries
+            self.audio = audio
+            self.tags = tags
+            self.cues = cues
+        }
+    }
+
+    package static let invalid = NoteError.invalid("原生笔记包的格式、记录长度或校验和无效")
+    package static let magic = Data("NOTEGOOSE\u{1}".utf8)
+    package static let maxManifest = 16*1024*1024
+    package static let maxPage = 128*1024*1024
+    package static let customColorVersion = 13
+
+    // Per-run text RGBA predates custom object colors and has its own version gate.
+    package static func hasCustomColors(_ page:CommittedPage) -> Bool {
+        page.strokes.contains { $0.inkColor?.isCustom == true } ||
+        page.textBoxes.contains { $0.inkColor?.isCustom == true } ||
+        page.shapes.contains { $0.color.isCustom }
+    }
+
+    package static func validHash(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    package static func validateManifest(_ data:Data) throws -> (Manifest,UInt64) {
+        guard !data.isEmpty,data.count <= maxManifest else { throw invalid }
+        let manifest = try PropertyListDecoder().decode(Manifest.self,from:data)
+        return (manifest,try validateManifest(manifest))
+    }
+
+    package static func validateManifest(_ manifest:Manifest) throws -> UInt64 {
+        guard (1...13).contains(manifest.version) else { throw NoteError.invalid("不支持此原生笔记包版本") }
+        guard manifest.revision >= 0, manifest.revision < Int.max, !manifest.document.pages.isEmpty else { throw invalid }
+        var bytes:UInt64 = 0
+        var keys = Set<String>()
+        for entry in manifest.entries {
+            guard validHash(entry.sha256), entry.size > 0, UInt64(entry.size) <= UInt64.max-bytes,
+                  keys.insert(entry.kind.rawValue+"/"+entry.key).inserted else { throw invalid }
+            switch entry.kind {
+            case .page: guard UUID(uuidString:entry.key)?.uuidString == entry.key, entry.size <= maxPage else { throw invalid }
+            case .pdf, .image, .audio: guard entry.key == entry.sha256 else { throw invalid }
+            }
+            bytes += UInt64(entry.size)
+        }
+        return bytes
+    }
+}

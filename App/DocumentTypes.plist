@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>NoteGoose</string>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
+	<key>UIFileSharingEnabled</key><true/>
+	<key>UISupportsDocumentBrowser</key><true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Record lectures or meetings and sync the audio with your handwriting in this notebook.</string>
+	<key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>app.notegoose.text-box</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeDescription</key><string>Editable Text Box</string>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>app.notegoose.working-document</string>
+            <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
+            <key>UTTypeDescription</key><string>NoteGoose Document</string>
+            <key>UTTypeIcons</key><dict><key>UTTypeIconText</key><string>NOTE</string></dict>
+            <key>UTTypeTagSpecification</key><dict>
+                <key>public.filename-extension</key><array><string>notegoose</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>app.notegoose.organizer-page</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeDescription</key><string>Notebook Page</string>
+        </dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>NoteGoose Exchange Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>app.notegoose.document</string>
+			<key>UTTypeIcons</key><dict><key>UTTypeIconText</key><string>COPY</string></dict>
+            <key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ngexport</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>app.notegoose.library-backup</string>
+			<key>UTTypeDescription</key>
+			<string>NoteGoose Library Backup</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeIcons</key><dict><key>UTTypeIconText</key><string>BAK</string></dict>
+            <key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>ngbackup</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+        <dict>
+            <key>CFBundleTypeName</key><string>NoteGoose Document</string>
+            <key>LSItemContentTypes</key><array><string>app.notegoose.working-document</string></array>
+            <key>LSTypeIsPackage</key><true/>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+        </dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF and Images</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+				<string>public.png</string>
+				<string>public.jpeg</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Editable NoteGoose Document</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.notegoose.document</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>ZIP Archive</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>NoteGoose Library Backup</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.notegoose.library-backup</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+</dict>
+</plist>

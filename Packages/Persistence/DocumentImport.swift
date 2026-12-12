@@ -1,0 +1,685 @@
+import DocumentCore
+import Darwin
+import Foundation
+import NativeDocumentIO
+
+public struct DocumentImportRequest: Sendable {
+    public enum SourcePolicy: Sendable {
+        /// Files picked from another app or another provider must never be
+        /// moved or deleted by the importer.
+        case keep
+        /// Files already copied into this app's Documents directory are USB /
+        /// Files staging input. They move to a visible recovery directory only
+        /// after the published package has been verified.
+        case quarantine
+    }
+
+    public let url: URL
+    public let destination: URL
+    public let policy: SourcePolicy
+    public let deduplicate: Bool
+    public let delivery: NotebookStore.Delivery?
+
+    public init(url: URL, destination: URL, policy: SourcePolicy = .keep, deduplicate: Bool = false,
+                delivery: NotebookStore.Delivery? = nil) {
+        self.url = url
+        self.destination = destination
+        self.policy = policy
+        self.deduplicate = deduplicate
+        self.delivery = delivery
+    }
+}
+
+public struct DocumentImportProgress: Sendable {
+    public enum Phase: String, Sendable {
+        case preparing, extracting, importing, finished
+    }
+    public let phase: Phase
+    public let completed: Int
+    public let total: Int
+    public let current: String
+
+    public init(phase: Phase, completed: Int, total: Int, current: String) {
+        self.phase = phase; self.completed = completed; self.total = total; self.current = current
+    }
+
+    public var fraction: Double {
+        guard total > 0 else { return 0 }
+        return min(1, Double(completed) / Double(total))
+    }
+}
+
+public struct DocumentImportFailure: Sendable, Equatable {
+    public let name: String
+    public let message: String
+}
+
+public struct ImportedDocument: Sendable, Equatable {
+    public let id: UUID
+    public let title: String
+    public let url: URL
+    public let version: UUID?
+    public let originalID: UUID?
+
+    public init(id: UUID, title: String, url: URL, version: UUID? = nil, originalID: UUID? = nil) {
+        self.id = id; self.title = title; self.url = url; self.version = version; self.originalID = originalID
+    }
+}
+
+public struct DocumentImportReport: Sendable {
+    public var imported = [ImportedDocument]()
+    public var skipped = [String]()
+    public var failures = [DocumentImportFailure]()
+    public var canceled = false
+    public var sourceWarnings = [String]()
+
+    public var didChangeLibrary: Bool { !imported.isEmpty }
+    public var summary: String {
+        var parts = [String]()
+        if !imported.isEmpty { parts.append(String(localized: "已导入 \(imported.count) 个文档")) }
+        if !skipped.isEmpty { parts.append(String(localized: "跳过 \(skipped.count) 个未支持项目")) }
+        if !failures.isEmpty { parts.append(String(localized: "\(failures.count) 个失败")) }
+        if canceled { parts.append(String(localized: "已取消")) }
+        return parts.isEmpty ? String(localized: "没有发现可导入的文件") : parts.joined(separator:"，")
+    }
+}
+
+extension NotebookStore {
+    /// One conversion path for Files, Finder/USB, drag and drop, the share
+    /// extension, folders and ZIP archives. Individual failures never abort
+    /// the rest of the batch, and sources are only retired after the package
+    /// has been read back successfully.
+    public func importDocuments(_ requests: [DocumentImportRequest],
+                                inspectPDF: @escaping @Sendable (URL) throws -> [NotePage],
+                                allowsPDFVersion: @escaping @Sendable (URL) throws -> Bool = { _ in true },
+                                progress: @escaping @Sendable (DocumentImportProgress) -> Void = { _ in }) async -> DocumentImportReport {
+        let context = ImportContext(store: self, inspectPDF: inspectPDF, allowsPDFVersion: allowsPDFVersion, progress: progress)
+        return await context.run(requests)
+    }
+
+    /// Called on launch and before an automatic import, off the UI thread.
+    public nonisolated func purgeImportedOriginals() {
+        OriginalRetention(library:root,documents:.documentsDirectory).purge()
+    }
+
+    /// Packages are leaves. Expansion is only for user-visible folders and for
+    /// a freshly extracted ZIP in private storage.
+    fileprivate func importEngineDirectory(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
+                                           deduplicate: Bool, context: ImportContext) async {
+        let fm = FileManager.default
+        let name = NotebookStore.documentFilename(source.lastPathComponent)
+        let target = ImportPaths.existingDirectory(destination.appendingPathComponent(name,isDirectory:true))
+        do { try fm.createDirectory(at:target,withIntermediateDirectories:true) }
+        catch { context.fail(source.lastPathComponent,error); return }
+
+        let sourcePath = source.standardizedFileURL.resolvingSymlinksInPath().path
+        guard let enumerator = fm.enumerator(at:source,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey,.fileSizeKey],
+                                              options:[.skipsHiddenFiles]) else {
+            context.fail(source.lastPathComponent,NoteError.invalid("无法读取文件夹"))
+            return
+        }
+        while let item = enumerator.nextObject() as? URL {
+            if Task.isCancelled { context.canceled = true; return }
+            let values = try? item.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                context.skip(item.lastPathComponent,String(localized: "符号链接不会导入"))
+                continue
+            }
+            let itemPath = item.standardizedFileURL.resolvingSymlinksInPath().path
+            guard itemPath.hasPrefix(sourcePath + "/") else { continue }
+            let relative = itemPath.dropFirst(sourcePath.count).trimmingCharacters(in:CharacterSet(charactersIn:"/"))
+            guard !relative.isEmpty else { continue }
+            let destinationDirectory = target.appendingPathComponent((relative as NSString).deletingLastPathComponent,isDirectory:true)
+            if values?.isDirectory == true {
+                let ext = item.pathExtension.lowercased()
+                if NotebookFileKind.resolve(ext) == .working {
+                    enumerator.skipDescendants()
+                    await context.importPackage(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate)
+                } else if ext == "zip" {
+                    enumerator.skipDescendants()
+                    await importEngineZIP(item,into:destinationDirectory,policy:policy,deduplicate:deduplicate,
+                                          delivery:nil,context:context)
+                } else {
+                    do { try fm.createDirectory(at:destinationDirectory,withIntermediateDirectories:true) }
+                    catch { context.fail(item.lastPathComponent,error) }
+                }
+            } else {
+                await context.importFile(item,destination:destinationDirectory,policy:policy,deduplicate:deduplicate,delivery:nil)
+            }
+        }
+        if policy == .quarantine {
+            ImportPaths.removeEmptyDirectories(source)
+            if let items = try? fm.contentsOfDirectory(atPath:source.path), items.isEmpty {
+                try? fm.removeItem(at:source)
+            }
+        }
+    }
+
+    fileprivate func importEngineZIP(_ source: URL, into destination: URL, policy: DocumentImportRequest.SourcePolicy,
+                                     deduplicate: Bool, delivery: NotebookStore.Delivery?, context: ImportContext) async {
+        guard context.zipDepth < 3 else {
+            context.fail(source.lastPathComponent,NoteError.invalid("ZIP 嵌套层级过深"))
+            return
+        }
+        let fm = FileManager.default
+        let staging = context.staging.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let original = policy == .quarantine ? try? OriginalRetention.capture(source) : nil
+        context.report(.extracting,source.lastPathComponent)
+        do {
+            try ZipExtract.extract(source,to:staging)
+        } catch {
+            try? fm.removeItem(at:staging)
+            context.fail(source.lastPathComponent,error)
+            return
+        }
+        defer { try? fm.removeItem(at:staging) }
+        let failuresBefore = context.failures.count
+        let skippedBefore = context.skipped.count, importedBefore = context.imported.count
+        context.zipDepth += 1
+        defer { context.zipDepth -= 1 }
+
+        do {
+            let roots = try fm.contentsOfDirectory(at:staging,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],
+                                                   options:[.skipsHiddenFiles])
+            if roots.isEmpty {
+                context.skip(source.lastPathComponent,String(localized: "ZIP 中没有文件"))
+            } else if roots.count == 1, let only = roots.first,
+                      try only.resourceValues(forKeys:[.isDirectoryKey]).isDirectory == true {
+                if NotebookFileKind.resolve(only.pathExtension) == .working {
+                    await context.importPackage(only,destination:destination,policy:.keep,deduplicate:deduplicate)
+                } else {
+                    await importEngineDirectory(only,into:destination,policy:.keep,deduplicate:deduplicate,context:context)
+                }
+            } else if roots.count == 1, let only = roots.first {
+                await context.importFile(only,destination:destination,policy:.keep,deduplicate:deduplicate,delivery:nil)
+            } else {
+                let folder = ImportPaths.existingDirectory(destination.appendingPathComponent(
+                    NotebookStore.documentFilename(source.deletingPathExtension().lastPathComponent),isDirectory:true))
+                try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+                for root in roots.sorted(by:{ $0.lastPathComponent < $1.lastPathComponent }) {
+                    if Task.isCancelled { context.canceled = true; break }
+                    let isDirectory = try root.resourceValues(forKeys:[.isDirectoryKey]).isDirectory == true
+                    if isDirectory, NotebookFileKind.resolve(root.pathExtension) == .working {
+                        await context.importPackage(root,destination:folder,policy:.keep,deduplicate:deduplicate)
+                    } else if isDirectory {
+                        await importEngineDirectory(root,into:folder,policy:.keep,deduplicate:deduplicate,context:context)
+                    } else {
+                        await context.importFile(root,destination:folder,policy:.keep,deduplicate:deduplicate,delivery:nil)
+                    }
+                }
+            }
+        } catch {
+            context.fail(source.lastPathComponent,error)
+        }
+        if context.failures.count == failuresBefore, context.skipped.count == skippedBefore,
+           context.imported.count > importedBefore, !context.canceled, !Task.isCancelled {
+            context.retire(source,policy,original)
+        } else if policy == .quarantine {
+            context.sourceWarnings.append(source.lastPathComponent+String(localized: " 保留在收件位置：部分内容导入失败，可修正后重试"))
+        }
+    }
+}
+
+/// State is confined to the NotebookStore actor for one batch. The class only
+/// lets recursive helpers share counters across awaits.
+private final class ImportContext: @unchecked Sendable {
+    let store: NotebookStore
+    let inspectPDF: @Sendable (URL) throws -> [NotePage]
+    let allowsPDFVersion: @Sendable (URL) throws -> Bool
+    let progress: @Sendable (DocumentImportProgress) -> Void
+    let staging: URL
+    var imported = [ImportedDocument]()
+    var skipped = [String]()
+    var failures = [DocumentImportFailure]()
+    var sourceWarnings = [String]()
+    var canceled = false
+    var completed = 0
+    var total = 0
+    var zipDepth = 0
+    private let fm = FileManager.default
+    private var reported = Set<String>()
+
+    init(store: NotebookStore, inspectPDF: @escaping @Sendable (URL) throws -> [NotePage],
+         allowsPDFVersion: @escaping @Sendable (URL) throws -> Bool,
+         progress: @escaping @Sendable (DocumentImportProgress) -> Void) {
+        self.store = store
+        self.inspectPDF = inspectPDF
+        self.allowsPDFVersion = allowsPDFVersion
+        self.progress = progress
+        staging = store.root.appendingPathComponent("ImportStaging",isDirectory:true)
+    }
+
+    func run(_ requests: [DocumentImportRequest]) async -> DocumentImportReport {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at:staging,withIntermediateDirectories:true)
+            if requests.contains(where:{ $0.policy == .quarantine }) { purgeHistory() }
+        } catch { fail(String(localized: "导入暂存目录"),error) }
+        report(.preparing,String(localized: "准备导入"))
+        for request in requests {
+            if Task.isCancelled { canceled = true; break }
+            reported.removeAll()
+            report(.importing,request.url.lastPathComponent)
+            if request.policy == .quarantine {
+                guard ImportPaths.isInsideDocuments(request.url) else {
+                    fail(request.url.lastPathComponent,NoteError.invalid("只处理 App 文件共享目录中的自动导入文件"))
+                    continue
+                }
+            }
+            if request.url.pathExtension.lowercased() == "zip" {
+                await store.importEngineZIP(request.url,into:request.destination,policy:request.policy,
+                                            deduplicate:request.deduplicate,delivery:request.delivery,context:self)
+            } else {
+                await importFile(request.url,destination:request.destination,policy:request.policy,
+                                 deduplicate:request.deduplicate,delivery:request.delivery)
+            }
+        }
+        report(.finished,String(localized: "完成"))
+        var result = DocumentImportReport()
+        result.imported = imported; result.skipped = skipped; result.failures = failures
+        result.canceled = canceled; result.sourceWarnings = sourceWarnings
+        return result
+    }
+
+    func importFile(_ source: URL, destination: URL, policy: DocumentImportRequest.SourcePolicy,
+                    deduplicate: Bool, delivery: NotebookStore.Delivery?) async {
+        if Task.isCancelled { canceled = true; return }
+        let values = try? source.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+        if values?.isSymbolicLink == true { skip(source.lastPathComponent,String(localized: "符号链接不会导入")); return }
+        if values?.isDirectory == true {
+            if NotebookFileKind.resolve(source.pathExtension) == .working {
+                await importPackage(source,destination:destination,policy:policy,deduplicate:deduplicate)
+            } else if source.pathExtension.lowercased() == "zip" {
+                await store.importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate,
+                                            delivery:delivery,context:self)
+            } else {
+                await store.importEngineDirectory(source,into:destination,policy:policy,deduplicate:deduplicate,context:self)
+            }
+            return
+        }
+        let ext = source.pathExtension.lowercased()
+        let countsAsDocument = ["pdf","png","jpeg","jpg"].contains(ext) || NotebookFileKind.isExchangeFile(ext)
+        let original = policy == .quarantine && countsAsDocument ? try? OriginalRetention.capture(source) : nil
+        if countsAsDocument { total += 1 }
+        defer { if countsAsDocument { completed += 1 } }
+        do {
+            switch ext {
+            case "pdf":
+                if deduplicate, let hash = original?.digest ?? (try? NotebookStore.hash(source)) {
+                    let stem = NotebookStore.documentFilename(source.deletingPathExtension().lastPathComponent)
+                    let destinationPath = destination.standardizedFileURL.resolvingSymlinksInPath().path
+                    for note in try await store.notebooks()
+                        where note.sourceHash == hash && NotebookStore.documentFilename(note.title) == stem {
+                        guard let existing = try? await store.workingFile(for:note.id) else { continue }
+                        if existing.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == destinationPath,
+                           let state = try? NotebookFilePackage.read(existing), state.manifest.document.sourceHash == hash,
+                           state.manifest.entries.contains(where:{ $0.kind == .pdf && $0.key == hash }),
+                           (try? NotebookFilePackage.verifyObjects(state,in:existing)) != nil {
+                            skip(source.lastPathComponent,String(localized: "资料库已包含同一 PDF"))
+                            retire(source,policy,original)
+                            return
+                        }
+                    }
+                }
+                let note = try await store.importPDF(source,folder:nil,delivery:delivery,inspect:inspectPDF)
+                let url = try await verifyWorkingFile(note,in:destination)
+                imported.append(ImportedDocument(id:note.id,title:note.title,url:url))
+                retire(source,policy,original)
+            case "png","jpeg","jpg":
+                let note = try await store.importImage(source,folder:nil,delivery:delivery)
+                let url = try await verifyWorkingFile(note,in:destination)
+                imported.append(ImportedDocument(id:note.id,title:note.title,url:url))
+                retire(source,policy,original)
+            case _ where NotebookFileKind.resolve(ext) == .working:
+                throw NativePackage.invalid
+            case _ where NotebookFileKind.isExchangeFile(ext):
+                let received = try await store.importFileVersion(source,folder:nil,delivery:delivery,
+                    allowsVersion:allowsPDFVersion,inspectPDF:inspectPDF)
+                let note = received.notebook
+                let url = try await verifyWorkingFile(note,in:destination)
+                imported.append(ImportedDocument(id:note.id,title:note.title,url:url,
+                                                 version:received.version,originalID:received.originalID))
+                retire(source,policy,original)
+            case "zip":
+                await store.importEngineZIP(source,into:destination,policy:policy,deduplicate:deduplicate,
+                                            delivery:delivery,context:self)
+            case _ where NotebookFileKind.resolve(ext) == .backup:
+                skip(source.lastPathComponent,String(localized: "资料库备份请在维护页恢复"))
+            default:
+                skip(source.lastPathComponent,String(localized: "不支持的文件类型"))
+            }
+        } catch is CancellationError {
+            canceled = true
+        } catch {
+            fail(source.lastPathComponent,error)
+        }
+    }
+
+    func importPackage(_ source: URL, destination: URL, policy: DocumentImportRequest.SourcePolicy, deduplicate: Bool) async {
+        do {
+            try Task.checkCancellation()
+            let state = try NotebookStore.readSelectedFile(source,NotebookFilePackage.read)
+            if deduplicate, let existing = try await store.workingFile(for:state.manifest.document.id),
+               fm.fileExists(atPath:existing.path),
+               let current = try? NotebookFilePackage.read(existing), current.digest == state.digest,
+               (try? NotebookFilePackage.verifyObjects(current,in:existing)) != nil {
+                skip(source.lastPathComponent,String(localized: "资料库已包含此工作文稿"))
+                // A package is a directory. Never schedule recursive deletion.
+                return
+            }
+            try fm.createDirectory(at:destination,withIntermediateDirectories:true)
+            let target = ImportPaths.unique(destination,stem:source.deletingPathExtension().lastPathComponent,
+                                            extension:NotebookFileKind.working.rawValue,directory:true)
+            let identity: PackageIdentity
+            if policy == .quarantine {
+                identity = try PackageIdentity(source)
+                try Task.checkCancellation()
+                try fm.moveItem(at:source,to:target)
+            } else {
+                let staging = destination.appendingPathComponent("."+UUID().uuidString,isDirectory:true)
+                try fm.createDirectory(at:staging,withIntermediateDirectories:false)
+                identity = try PackageIdentity(staging)
+                do {
+                    try NotebookStore.readSelectedFile(source) {
+                        try NotebookFilePackage.copyPublication(state,from:$0,to:staging)
+                    }
+                    try Task.checkCancellation()
+                    try fm.moveItem(at:staging,to:target)
+                } catch {
+                    if (try? PackageIdentity(staging)) == identity { try? fm.removeItem(at:staging) }
+                    throw error
+                }
+            }
+            do {
+                // Import can remap a Files duplicate. The original manifest ID
+                // belongs to the source until the first edit of the new copy.
+                let note = try await store.openImportedPackage(target,destination:destination,inspectPDF:inspectPDF)
+                imported.append(ImportedDocument(id:note.id,title:note.title,url:target))
+            } catch {
+                identity.rollback(target,state:state,original:policy == .quarantine ? source : nil)
+                throw error
+            }
+        } catch is CancellationError {
+            canceled = true
+        } catch {
+            fail(source.lastPathComponent,error)
+        }
+    }
+
+    /// A user-visible name can refer to another package by the time inspection finishes.
+    private struct PackageIdentity: Equatable {
+        let device:Int32
+        let inode:UInt64
+        let birth: Int64
+
+        init(_ url:URL) throws {
+            var info = stat()
+            guard lstat(url.path,&info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw NativePackage.invalid }
+            device = info.st_dev
+            inode = info.st_ino
+            birth = Int64(info.st_birthtimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_birthtimespec.tv_nsec)
+        }
+
+        func rollback(_ target:URL,state:NotebookFilePackage.State,original:URL?) {
+            var error:NSError?
+            NSFileCoordinator().coordinate(writingItemAt:target,options:[],error:&error) { folder in
+                let fm = FileManager.default
+                guard (try? Self(folder)) == self,
+                      (try? NotebookFilePackage.verifiedDigest(folder)) == state.digest else { return }
+                if let original {
+                    try? fm.moveItem(at:folder,to:original)
+                    return
+                }
+                let index = NotebookFilePackage.index
+                let hashes = Set(state.manifest.entries.map(\.sha256))
+                guard let objects = try? NotebookFilePackage.objects(folder),
+                      (try? Set(fm.contentsOfDirectory(atPath:folder.path))) == [index,"Objects"],
+                      (try? Set(fm.contentsOfDirectory(atPath:objects.path))) == hashes else { return }
+                for entry in state.manifest.entries {
+                    let object = objects.appendingPathComponent(entry.sha256)
+                    guard (try? NotebookFilePackage.size(object)) == entry.size,
+                          (try? NotebookStore.hash(object)) == entry.sha256 else { return }
+                }
+                // Never recursively delete a visible directory. Ignore new, unowned entries.
+                guard (try? Self(folder)) == self, (try? NotebookFilePackage.verifiedDigest(folder)) == state.digest else { return }
+                for hash in hashes { _ = unlink(objects.appendingPathComponent(hash).path) }
+                _ = unlink(folder.appendingPathComponent(index).path)
+                _ = rmdir(objects.path)
+                _ = rmdir(folder.path)
+            }
+        }
+    }
+
+    private func verifyWorkingFile(_ note: Notebook, in destination: URL) async throws -> URL {
+        try fm.createDirectory(at:destination,withIntermediateDirectories:true)
+        if try await store.workingFile(for:note.id) == nil {
+            _ = try await store.createWorkingFile(note.id,in:destination)
+        }
+        guard let url = try await store.workingFile(for:note.id), fm.fileExists(atPath:url.path) else {
+            throw NoteError.invalid("工作文稿未发布")
+        }
+        let state = try NotebookFilePackage.read(url)
+        try NotebookFilePackage.verifyObjects(state,in:url)
+        guard state.manifest.document.id == note.id,
+              state.manifest.document.sourceHash == note.sourceHash,
+              state.manifest.document.pages.map(\.id) == note.pages.map(\.id) else {
+            throw NoteError.invalid("工作文稿发布校验失败")
+        }
+        return url
+    }
+
+    func fail(_ name: String, _ error: Error) {
+        failures.append(DocumentImportFailure(name:name,message:error.localizedDescription))
+        progress(DocumentImportProgress(phase:.importing,completed:completed,total:max(total,completed+1),current:name))
+    }
+
+    func skip(_ name: String, _ message: String) {
+        if reported.insert(name+"\u{0}"+message).inserted { skipped.append(name+" · "+message) }
+    }
+
+    func cancel() { canceled = true }
+
+    func report(_ phase: DocumentImportProgress.Phase,_ current: String) {
+        progress(DocumentImportProgress(phase:phase,completed:completed,total:max(total,completed+1),current:current))
+    }
+
+    func retire(_ source: URL,_ policy: DocumentImportRequest.SourcePolicy,_ original:OriginalRetention.Fingerprint?) {
+        guard policy == .quarantine,!canceled,!Task.isCancelled else { return }
+        do {
+            guard let original else { throw CocoaError(.fileReadUnknown) }
+            try OriginalRetention(library:store.root,documents:.documentsDirectory).retire(source,matching:original)
+        } catch {
+            sourceWarnings.append(source.lastPathComponent+String(localized: " 已导入，但原件未能移入 ImportedOriginals：")+error.localizedDescription)
+        }
+    }
+
+    private func purgeHistory() {
+        store.purgeImportedOriginals()
+    }
+}
+
+/// Files owns the public folder. Only a private receipt authorizes retiring a
+/// single unchanged file. Losing that receipt intentionally leaves the file.
+struct OriginalRetention {
+    let library:URL
+    let documents:URL
+    init(library:URL,documents:URL) {
+        self.library = library
+        self.documents = LocalDocuments.home(for:library,in:documents)
+    }
+
+    private var receipts:URL { library.appendingPathComponent("OriginalReceipts",isDirectory:true) }
+    private var history:URL { documents.appendingPathComponent("ImportedOriginals",isDirectory:true) }
+    private let fm = FileManager.default
+
+    struct Identity:Codable,Equatable {
+        let device:Int32
+        let inode:UInt64
+        let created,modified:Int64
+    }
+    struct Fingerprint:Codable,Equatable {
+        let identity:Identity
+        let digest:String
+    }
+    private struct Receipt:Codable {
+        let name:String
+        let retired:Date
+        let file:Fingerprint
+        var day:String { String(ISO8601DateFormatter().string(from:retired).prefix(10)) }
+    }
+
+    private static func identity(_ directory:Int32,_ name:String) throws -> Identity {
+        var info = stat()
+        guard fstatat(directory,name,&info,AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFREG,info.st_nlink == 1 else { throw CocoaError(.fileReadUnknown) }
+        func nanos(_ time:timespec) -> Int64 { Int64(time.tv_sec) &* 1_000_000_000 &+ Int64(time.tv_nsec) }
+        return Identity(device:info.st_dev,inode:info.st_ino,created:nanos(info.st_birthtimespec),modified:nanos(info.st_mtimespec))
+    }
+
+    static func capture(_ source:URL) throws -> Fingerprint {
+        let before = try identity(AT_FDCWD,source.path)
+        let hash = try NotebookStore.hash(source)
+        guard try identity(AT_FDCWD,source.path) == before else { throw CocoaError(.fileReadUnknown) }
+        return Fingerprint(identity:before,digest:hash)
+    }
+
+    // The system container may itself be reached through /var. Start at the
+    // supplied sandbox root and refuse links for every user-controlled name.
+    private func openDay(_ day:String,create:Bool) throws -> Int32 {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        func child(_ parent:Int32,_ name:String) throws -> Int32 {
+            if create,mkdirat(parent,name,0o700) != 0,errno != EEXIST {
+                throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+            }
+            let fd = openat(parent,name,flags)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+            return fd
+        }
+        let home = Darwin.open(documents.path,flags)
+        guard home >= 0 else { throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO) }
+        defer { Darwin.close(home) }
+        let directory = try child(home,history.lastPathComponent)
+        defer { Darwin.close(directory) }
+        return try child(directory,day)
+    }
+
+    @discardableResult
+    func retire(_ source:URL,matching original:Fingerprint,now:Date = Date()) throws -> URL {
+        guard LocalDocuments.contains(source,in:documents),
+              try Self.identity(AT_FDCWD,source.path) == original.identity else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let day = String(ISO8601DateFormatter().string(from:now).prefix(10))
+        let folder = history.appendingPathComponent(day,isDirectory:true)
+        if !fm.fileExists(atPath:receipts.path) { try fm.createDirectory(at:receipts,withIntermediateDirectories:false) }
+        guard try fm.attributesOfItem(atPath:receipts.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let fd = try openDay(day,create:true)
+        defer { Darwin.close(fd) }
+        let target = ImportPaths.uniqueItem(in:folder,from:source)
+        let receipt = Receipt(name:target.lastPathComponent,retired:now,file:original)
+        let ticket = receipts.appendingPathComponent(UUID().uuidString)
+        let data = try PropertyListEncoder().encode(receipt)
+        // No cross-volume copy or replacement. A crash between the move and
+        // receipt publication leaves a recoverable, untracked original.
+        guard renameatx_np(AT_FDCWD,source.path,fd,receipt.name,UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+        }
+        try data.write(to:ticket,options:.atomic)
+        return target
+    }
+
+    func purge(now:Date = Date()) {
+        guard (try? fm.attributesOfItem(atPath:receipts.path)[.type] as? FileAttributeType) == .typeDirectory,
+              let tickets = try? fm.contentsOfDirectory(at:receipts,includingPropertiesForKeys:nil,options:.skipsHiddenFiles) else { return }
+        for ticket in tickets {
+            if Task.isCancelled { return }
+            guard UUID(uuidString:ticket.lastPathComponent) != nil,
+                  (try? fm.attributesOfItem(atPath:ticket.path)[.type] as? FileAttributeType) == .typeRegular,
+                  let data = try? Data(contentsOf:ticket),
+                  let entry = try? PropertyListDecoder().decode(Receipt.self,from:data),
+                  now.timeIntervalSince(entry.retired) >= 7*86400,
+                  !entry.name.isEmpty,entry.name != ".",entry.name != "..",
+                  !entry.name.contains("/"),!entry.name.contains("\0") else { continue }
+            let folder = history.appendingPathComponent(entry.day,isDirectory:true)
+            let target = folder.appendingPathComponent(entry.name)
+            // Pin the directory with no symlinks, including at intermediate
+            // components. unlinkat without AT_REMOVEDIR never removes trees.
+            guard let fd = try? openDay(entry.day,create:false) else { continue }
+            defer { Darwin.close(fd) }
+            guard (try? Self.identity(fd,entry.name)) == entry.file.identity else { continue }
+            var error:NSError?
+            NSFileCoordinator().coordinate(writingItemAt:target,options:.forDeleting,error:&error) { item in
+                guard item.standardizedFileURL == target.standardizedFileURL,
+                      (try? Self.capture(item)) == entry.file,
+                      (try? Self.identity(fd,entry.name)) == entry.file.identity,
+                      unlinkat(fd,entry.name,0) == 0 else { return }
+                _ = unlink(ticket.path)
+            }
+        }
+    }
+}
+
+private enum ImportPaths {
+    static let fm = FileManager.default
+
+    static func unique(_ directory: URL, stem: String, extension ext: String, directory isDirectory: Bool) -> URL {
+        let clean = NotebookStore.documentFilename(stem)
+        var candidate = directory.appendingPathComponent(clean+"."+ext,isDirectory:isDirectory)
+        var suffix = 1
+        while fm.fileExists(atPath:candidate.path) {
+            suffix += 1
+            candidate = directory.appendingPathComponent("\(clean) (\(suffix))."+ext,isDirectory:isDirectory)
+        }
+        return candidate
+    }
+
+    static func uniqueItem(in directory: URL, from source: URL) -> URL {
+        let leaf = source.lastPathComponent
+        let ext = (leaf as NSString).pathExtension
+        let stem = (leaf as NSString).deletingPathExtension
+        var candidate = directory.appendingPathComponent(leaf)
+        var suffix = 1
+        while fm.fileExists(atPath:candidate.path) {
+            suffix += 1
+            let name = ext.isEmpty ? "\(stem) (\(suffix))" : "\(stem) (\(suffix)).\(ext)"
+            candidate = directory.appendingPathComponent(name)
+        }
+        return candidate
+    }
+
+    static func existingDirectory(_ url: URL) -> URL {
+        var isDirectory: ObjCBool = false
+        if fm.fileExists(atPath:url.path,isDirectory:&isDirectory), isDirectory.boolValue { return url }
+        if fm.fileExists(atPath:url.path) {
+            var suffix = 1
+            var candidate = url
+            while fm.fileExists(atPath:candidate.path) {
+                suffix += 1
+                candidate = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent) (\(suffix))",isDirectory:true)
+            }
+            return candidate
+        }
+        return url
+    }
+
+    static func isInsideDocuments(_ url: URL) -> Bool {
+        let documents = URL.documentsDirectory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasPrefix(documents)
+    }
+
+    static func removeEmptyDirectories(_ root: URL) {
+        guard let enumerator = fm.enumerator(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey],options:[.skipsHiddenFiles]) else { return }
+        var directories = [URL]()
+        while let item = enumerator.nextObject() as? URL {
+            guard let values = try? item.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]) else { continue }
+            if values.isDirectory == true && values.isSymbolicLink != true { directories.append(item) }
+        }
+        for directory in directories.sorted(by:{ $0.path.count > $1.path.count }) {
+            if let items = try? fm.contentsOfDirectory(atPath:directory.path), items.isEmpty { try? fm.removeItem(at:directory) }
+        }
+    }
+}

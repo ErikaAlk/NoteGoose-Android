@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "revision": 0,
+  "document": {
+    "id": "10000000-0000-4000-8000-000000000001",
+    "title": "Hello NoteGoose",
+    "pages": [
+      {
+        "id": "10000000-0000-4000-8000-000000000002",
+        "mapping": {
+          "crop": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 420.0,
+            "height": 540.0
+          },
+          "rotation": 0
+        },
+        "template": "grid.v1"
+      }
+    ]
+  }
+}

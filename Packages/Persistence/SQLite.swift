@@ -1,0 +1,100 @@
+import CSQLite
+import DocumentCore
+import Foundation
+
+enum Value { case text(String), blob(Data), int(Int64), null }
+
+final class Database {
+    private let db: OpaquePointer
+    init(_ url: URL?, readOnly:Bool = false) throws {
+        var handle: OpaquePointer?
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        guard sqlite3_open_v2(url?.path ?? ":memory:", &handle, access | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let handle else {
+            let reason = handle.map { String(cString: sqlite3_errmsg($0)) } ?? String(localized: "无法打开数据库")
+            sqlite3_close(handle)
+            throw NoteError.invalid(reason)
+        }
+        db = handle
+        sqlite3_busy_timeout(db, 5000)
+    }
+    deinit { sqlite3_close(db) }
+    private func check(_ result: Int32) throws {
+        guard result == SQLITE_OK else { throw NoteError.invalid(String(cString: sqlite3_errmsg(db))) }
+    }
+
+    func query<T>(_ sql: String, _ values: [Value] = [], read: (OpaquePointer) throws -> T) throws -> [T] {
+        var handle: OpaquePointer?
+        try check(sqlite3_prepare_v2(db, sql, -1, &handle, nil))
+        guard let statement = handle else { throw NoteError.invalid("空的数据库命令") }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            switch value {
+            case .text(let string): try check(sqlite3_bind_text(statement, index, string, -1, transient))
+            case .blob(let data):
+                try data.withUnsafeBytes { bytes in
+                    try check(sqlite3_bind_blob64(statement, index, bytes.baseAddress, UInt64(bytes.count), transient))
+                }
+            case .int(let integer): try check(sqlite3_bind_int64(statement,index,integer))
+            case .null: try check(sqlite3_bind_null(statement, index))
+            }
+        }
+        var rows = [T]()
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW: rows.append(try read(statement))
+            case SQLITE_DONE: return rows
+            default: throw NoteError.invalid(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+    }
+    func run(_ sql: String, _ values: [Value] = []) throws {
+        _ = try query(sql, values) { _ in () }
+    }
+    func transaction<T>(write: Bool = true, _ operation: () throws -> T) throws -> T {
+        try run(write ? "BEGIN IMMEDIATE" : "BEGIN")
+        do {
+            let value = try operation()
+            try run("COMMIT")
+            return value
+        } catch {
+            // SQLite can abort the whole transaction itself (including on
+            // SQLITE_FULL). A second rollback would hide the original error.
+            if sqlite3_get_autocommit(db) == 0 { try run("ROLLBACK") }
+            throw error
+        }
+    }
+    func backup(to destination: URL,progress:Progress? = nil) throws {
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".import")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        do {
+            let target = try Database(temp)
+            guard let copy = sqlite3_backup_init(target.db, "main", db, "main") else {
+                throw NoteError.invalid(String(cString: sqlite3_errmsg(target.db)))
+            }
+            var step: Int32
+            repeat {
+                if Task.isCancelled || progress?.isCancelled == true {
+                    sqlite3_backup_finish(copy)
+                    throw CancellationError()
+                }
+                step = sqlite3_backup_step(copy,256)
+            } while step == SQLITE_OK
+            let finish = sqlite3_backup_finish(copy)
+            guard step == SQLITE_DONE, finish == SQLITE_OK else {
+                throw NoteError.invalid(String(localized: "SQLite 备份失败（\(step) / \(finish)）"))
+            }
+            // A standalone snapshot must open read-only before it has WAL sidecars.
+            try target.run("PRAGMA journal_mode=DELETE")
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
+        } else { try FileManager.default.moveItem(at: temp, to: destination) }
+    }
+    static func data(_ row: OpaquePointer, _ column: Int32 = 0) -> Data {
+        guard let pointer = sqlite3_column_blob(row, column) else { return Data() }
+        return Data(bytes: pointer, count: Int(sqlite3_column_bytes(row, column)))
+    }
+}

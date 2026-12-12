@@ -1,0 +1,4 @@
+framework module GoogleInkWindow {
+  umbrella header "GoogleInkWindow.h"
+  export *
+}
