@@ -32,6 +32,10 @@ let package = Package(
         .target(name: "PDFEngine", dependencies: ["ObjectEngine", "ImageEngine", "TextEngine", "DocumentCore", "InkGeometry"], path: "Packages/PDFEngine"),
         .target(name: "PDFTiles", dependencies: ["DocumentCore", "PDFEngine"], path: "Packages/PDFTiles"),
         .target(name: "ExportEngine", dependencies: ["InkGeometry", "NativeDocumentIO", "Persistence", "ObjectEngine", "ImageEngine", "TextEngine", "DocumentCore", "PDFEngine"], path: "Packages/ExportEngine"),
-        .target(name: "EditorKit", dependencies: ["PDFTiles", "ObjectEngine", "ImageEngine", "TextEngine", "DocumentCore", "PDFEngine", "InkEngine", "InkGeometry"], path: "Packages/EditorKit")
+        .target(name: "EditorKit", dependencies: ["PDFTiles", "ObjectEngine", "ImageEngine", "TextEngine", "DocumentCore", "PDFEngine", "InkEngine", "InkGeometry"], path: "Packages/EditorKit"),
+        .testTarget(name: "DataIntegrityTests", dependencies: [
+            "CSQLite", "DocumentCore", "DocumentThumbnail", "ExportEngine", "ImageEngine",
+            "InkEngine", "InkGeometry", "NativeDocumentIO", "PDFEngine", "Persistence"
+        ], path: "Tests/DataIntegrity")
     ], cxxLanguageStandard: .cxx20
 )

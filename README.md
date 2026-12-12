@@ -4,7 +4,7 @@
 
 Handwritten notes and document markup for iPad.
 
-[Download NoteGoose](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1) · [Installation guide](INSTALL.md) · [Your first notebook](#your-first-notebook) · [Sharing and backups](#sharing-and-backups) · [File format](FORMAT.md) · [Build from source](BUILD.md)
+[Download NoteGoose](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1) · [Installation guide](INSTALL.md) · [Your first notebook](#your-first-notebook) · [Sharing and backups](#sharing-and-backups) · [File format](FORMAT.md) · [Build from source](BUILD.md) · [Run tests](TESTING.md)
 
 <p align="center">
   <a href="screenshots/pdf-annotation.png"><img src="screenshots/pdf-annotation.png" width="49%" alt="A PDF lesson on ocean waves with highlighted text, a circled wavelength, and notes in the margin"></a>

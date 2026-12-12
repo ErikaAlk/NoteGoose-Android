@@ -26,6 +26,10 @@ xcodebuild -project NoteGoose.xcodeproj -scheme NoteGoose \
 
 The app is in `.build/Device/Build/Products/Release-iphoneos/NoteGoose.app`. A physical iPad needs a signed build. Configure the same team for the app and the thumbnail extension. For an independent installation, choose a separate app identifier and use its `.Thumbnail` suffix for the extension.
 
+## Test data integrity
+
+Run `swift test -c release --filter DataIntegrityTests` on an Apple silicon Mac. The [test guide](TESTING.md) lists the 12 cases and explains what they verify. GitHub Actions runs the [same command](.github/workflows/data-integrity.yml) on pushes and pull requests to `main`.
+
 ## Project layout
 
 - `App/` contains the system document browser, window scenes, notebook editor and translations.

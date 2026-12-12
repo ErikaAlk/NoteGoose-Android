@@ -1,0 +1,25 @@
+# Data integrity tests
+
+Run this command from the directory containing `Package.swift` on an Apple silicon Mac with Xcode installed. The Swift package targets macOS 14 or later. We verified it with Xcode 27.2.
+
+```sh
+swift test -c release --filter DataIntegrityTests
+```
+
+Expect **12 XCTest cases with zero failures and zero skips**. Each case creates its own temporary library and generates the documents, images or PDFs it needs. The tests run offline, without a signing identity, simulator, iPad or personal notebooks.
+
+## What the tests check
+
+| Test group | Cases | What must survive |
+| --- | ---: | --- |
+| [Saving and conflicts](Tests/DataIntegrity/DocumentSaveTests.swift) | 4 | Concurrent edits appear exactly once. Failed writes stay pending. Retrying preserves ink and attachment bytes. Conflicting local and external edits remain recoverable even after a move. |
+| [Import](Tests/DataIntegrity/ImportIntegrityTests.swift) | 2 | Missing objects and corrupt exchange files leave no partial notebook. A repaired file imports successfully and existing ink remains intact. |
+| [Migration and backups](Tests/DataIntegrity/BackupRecoveryTests.swift) | 4 | Failed migrations roll back and retry without duplicating ink. Restore rejects broken links and missing originals. A backup taken during writing restores a consistent sequence of committed strokes. |
+| [Page history and export](Tests/DataIntegrity/PageIntegrityTests.swift) | 1 | After inserting, duplicating, moving and deleting pages, undo and redo survive reopening. Page IDs, ink, the cover and the rendered PDF agree. |
+| [Two windows](Tests/DataIntegrity/WindowPublicationTests.swift) | 1 | Reopening a notebook while another session saves its reading position preserves both positions, the ink and a single copy of the notebook. |
+
+## Scope
+
+These tests exercise the storage and rendering engines. Reopening uses a new store instance, sometimes with an empty index. The migration test reconstructs the version 4 catalog failure in a temporary database and verifies recovery through schema version 32. It covers one migration path.
+
+Process termination, cloud synchronization, the iPad interface and Apple Pencil input require separate checks.
