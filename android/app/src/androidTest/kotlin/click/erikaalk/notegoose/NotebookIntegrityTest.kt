@@ -1,12 +1,18 @@
 package click.erikaalk.notegoose
 
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.ImageDecoder
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.PointerIcon
+import android.view.ViewGroup
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -474,11 +480,13 @@ class NotebookIntegrityTest {
         assertFalse(hard.accepts(down, 0.0, 1f))
         assertFalse(hard.accepts(down, .3, .82f))
         assertFalse(hard.accepts(down, .5, .25f))
+        assertFalse(hard.ready(.25f))
         assertTrue(hard.accepts(down, .75, .7f))
         val moving = press()
         assertFalse(moving.accepts(Pt(1132f, 500f), .12, .3f))
         assertFalse(moving.accepts(down, .4, .3f))
         assertFalse(moving.accepts(down, .5, .95f))
+        assertFalse(moving.ready(.95f))
         val firstSuccess = listOf(85, 75, 66, 55, 46, 36, 25, 16, 6, 1, 1)
         for ((i, percent) in firstSuccess.withIndex()) {
             val sample = press(i * 10f)
@@ -495,51 +503,107 @@ class NotebookIntegrityTest {
         org.junit.Assume.assumeTrue("需要支持压力轴的手写笔设备", devices.isNotEmpty())
         val device = devices.first()
         Library(temp.resolve("压感")).use { lib ->
-            val book = lib.importBook(Book.create("停笔", listOf(Sheet.blank("blank.v1"))))
+            val book = lib.importBook(Book.create("停笔", listOf(Sheet.blank())))
             val settings = "pressure-" + book.id
             val ed = lib.edit(book, settings)
             val context = instrument.targetContext
             val scope = MainScope()
-            ed.go(0, Anchor(ed.page.id, ed.page.bounds.center, 1f / context.resources.displayMetrics.density))
-            val frame = Bitmap.createBitmap(595, 842, Bitmap.Config.ARGB_8888)
-            val blue = android.graphics.Color.BLUE
+            val activity = instrument.startActivitySync(Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            val handler = Handler(Looper.getMainLooper())
+            ed.go(0, Anchor(ed.page.id, ed.page.bounds.center, 5.7f / context.resources.displayMetrics.density))
+            ed.configure(Tool.Erase.defaults.copy(width = 2.91f / MM_PER_POINT))
+            val frame = Bitmap.createBitmap(101, 101, Bitmap.Config.ARGB_8888)
+            val blue = Color.rgb(25, 136, 255)
             val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
-            val deadline = CountDownLatch(1)
+            val ready = CountDownLatch(1)
             lateinit var view: InkView
             var down = 0L
-            fun send(action: Int, force: Float) {
-                val coords = MotionEvent.PointerCoords().apply { x = 300f; y = 400f; pressure = force }
+            var x = 0
+            var y = 0
+            fun send(action: Int, force: Float) = instrument.runOnMainSync {
+                if (action == MotionEvent.ACTION_DOWN) down = SystemClock.uptimeMillis()
+                val coords = MotionEvent.PointerCoords().also {
+                    it.x = x.toFloat()
+                    it.y = y.toFloat()
+                    it.pressure = force
+                }
                 val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1,
                     arrayOf(pen), arrayOf(coords), 0, 0, 1f, 1f, device.id, 0, InputDevice.SOURCE_STYLUS, 0)
-                view.onTouchEvent(event)
+                if (action == MotionEvent.ACTION_HOVER_MOVE) {
+                    view.dispatchGenericMotionEvent(event)
+                    assertEquals(PointerIcon.getSystemIcon(activity, PointerIcon.TYPE_NULL), view.onResolvePointerIcon(event, 0))
+                } else view.dispatchTouchEvent(event)
                 event.recycle()
             }
-            fun cursor(): Boolean {
-                view.draw(android.graphics.Canvas(frame))
-                fun blueAt(x: Int) = android.graphics.Color.red(frame.getPixel(x, 400)) < 130 &&
-                    android.graphics.Color.blue(frame.getPixel(x, 400)) > 220
-                return (2..9).any { blueAt(300 - it) } && (2..9).any { blueAt(300 + it) }
+            val region = Rect()
+            fun checkFrame(visible: Boolean) {
+                // 只复制窗口中的笔尖区域，不主动调用画布的 draw。
+                val timeout = if (visible) down + 650 else SystemClock.uptimeMillis() + 200
+                do {
+                    val copied = CountDownLatch(1)
+                    var status = -1
+                    PixelCopy.request(activity.window, Rect(region), frame, { status = it; copied.countDown() }, handler)
+                    assertTrue(copied.await(2, TimeUnit.SECONDS))
+                    assertEquals(PixelCopy.SUCCESS, status)
+                    fun mark(dx: Int, dy: Int): Boolean {
+                        val c = frame.getPixel(50 + dx, 50 + dy)
+                        return Color.blue(c) - Color.red(c) > 100
+                    }
+                    val radii = listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1).map { (a, b) ->
+                        (1..48).lastOrNull { mark(it * a, it * b) } ?: 0
+                    }
+                    val now = SystemClock.uptimeMillis()
+                    check(now <= timeout) { "经过 ${now - down} 毫秒，蓝圈可见预期 $visible，四向半径 $radii" }
+                    if (if (visible) radii.all { it in 21..28 } else radii.all { it == 0 }) {
+                        android.util.Log.i("InkCursor", "停笔 ${now - down} 毫秒，四向半径 $radii")
+                        return
+                    }
+                } while (true)
+            }
+            fun at(elapsed: Long) {
+                val deadline = CountDownLatch(1)
+                handler.postAtTime({ deadline.countDown() }, down + elapsed)
+                assertTrue(deadline.await(3, TimeUnit.SECONDS))
             }
             instrument.runOnMainSync {
-                view = InkView(context, ed, PenFeedback(context, scope))
+                view = InkView(activity, ed, PenFeedback(context, scope))
                 view.show(ed.page, emptyMap(), ed.layout, ed.style, ed.positionKey,
                     ed.selection, false, false, null, 0f, 0f, blue, 0, { error("意外打开链接") }, { false })
-                view.layout(0, 0, frame.width, frame.height)
-                down = SystemClock.uptimeMillis()
-                send(MotionEvent.ACTION_DOWN, .15f)
-                val handler = Handler(Looper.getMainLooper())
-                handler.postAtTime({ send(MotionEvent.ACTION_MOVE, .7f) }, down + 100)
-                handler.postAtTime({ deadline.countDown() }, down + 550)
-                assertFalse(cursor())
+                activity.addContentView(view, ViewGroup.LayoutParams(-1, -1))
+                view.viewTreeObserver.registerFrameCommitCallback { ready.countDown() }
             }
-            assertTrue(deadline.await(3, TimeUnit.SECONDS))
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
             instrument.runOnMainSync {
-                assertTrue("静止重按时应显示蓝圈", cursor())
+                val pos = IntArray(2)
+                view.getLocationInWindow(pos)
+                x = view.width / 2 + 90
+                y = view.height / 2 + 140
+                region.set(0, 0, 101, 101)
+                region.offset(pos[0] + x - 50, pos[1] + y - 50)
+            }
+            for (initial in listOf(.15f, .75f)) {
+                send(MotionEvent.ACTION_DOWN, initial)
+                at(100)
+                if (initial < .5f) send(MotionEvent.ACTION_MOVE, .7f)
+                at(400)
+                checkFrame(false)
+                at(500)
+                checkFrame(true)
                 send(MotionEvent.ACTION_UP, 0f)
-                assertFalse(cursor())
+                checkFrame(false)
+            }
+            for (tool in listOf(MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER)) {
+                pen.toolType = tool
+                send(MotionEvent.ACTION_HOVER_MOVE, 0f)
+                instrument.waitForIdleSync()
+                checkFrame(false)
+            }
+            instrument.runOnMainSync {
                 assertTrue(ed.page.layers.isEmpty())
                 assertFalse(ed.canUndo)
                 view.cancelGesture()
+                activity.finish()
             }
             frame.recycle()
             scope.cancel()
