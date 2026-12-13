@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.*
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.*
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.OverScroller
@@ -139,6 +141,18 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     private var offset: Transform? = null
     private var pivot = Pt.Zero
     private var pressure: PressEraser? = null
+    private val inputHandler = Handler(Looper.getMainLooper())
+    private val pressureDeadline = Runnable {
+        if (gesture == Gesture.Draw && pressure?.pressed == true && outline == null &&
+            contactPage === ed.page && paper === ed.page && contactPosition == ed.positionKey &&
+            layout === ed.layout && Option.Pressure in ed.writing.options) {
+            // 笔尖停住后系统可能不再发送采样，立即在最后一点显示橡皮。
+            val point = raw.last()
+            raw.clear()
+            raw.add(point)
+            activateEraser()
+        }
+    }
     private var formed: Layer? = null
     private var outline: Outline? = null
     private var holdPoint = Pt.Zero
@@ -556,8 +570,10 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
             requestUnbufferedDispatch(event)
             val device = event.device
             hasPressure = device?.getMotionRange(MotionEvent.AXIS_PRESSURE) != null
-            if (gesture == Gesture.Draw && hasPressure && Option.Pressure in ed.writing.options)
+            if (gesture == Gesture.Draw && hasPressure && Option.Pressure in ed.writing.options) {
                 pressure = PressEraser(down, 4 * dp, ed.writing.sensitivity)
+                inputHandler.postAtTime(pressureDeadline, event.eventTime + PressEraser.HOLD_MS)
+            }
             hasTilt = device?.getMotionRange(MotionEvent.AXIS_TILT) != null
             hasOrientation = device?.getMotionRange(MotionEvent.AXIS_ORIENTATION) != null
             if (gesture == Gesture.Draw && event.pointerCount == 1) {
@@ -617,22 +633,9 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
                     return
                 }
                 val before = raw.size
-                val gate = when (event.actionMasked) {
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> null
-                    else -> pressure
-                }
+                val gate = if (event.actionMasked == MotionEvent.ACTION_MOVE) pressure else null
                 if (addSamples(event, i, raw, true, gate)) {
-                    removeCallbacks(hold)
-                    predictor = null
-                    pressure = null
-                    actual = ed.style(ed.writing.eraser)
-                    if (before > 0) {
-                        feedback.stop()
-                        feedback.start(actual.tool)
-                    }
-                    gesture = Gesture.Erase
-                    updateErase()
-                    invalidate()
+                    activateEraser()
                     return
                 }
                 if (Option.Shape in ed.writing.options && actual.tool != Tool.Marker &&
@@ -670,6 +673,19 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     }
 
     private fun scaleHandle(box: BoxPt) = paper.bounds.clamp(Pt(box.right, box.bottom) + Pt(7f, 7f) * (dp / zoom))
+
+    private fun activateEraser() {
+        inputHandler.removeCallbacks(pressureDeadline)
+        removeCallbacks(hold)
+        predictor = null
+        pressure = null
+        actual = ed.style(ed.writing.eraser)
+        feedback.stop()
+        feedback.start(actual.tool)
+        gesture = Gesture.Erase
+        updateErase()
+        invalidate()
+    }
 
     private fun updateErase() {
         val trail = erasing ?: EraserTrail(paper, actual).also { erasing = it }
@@ -796,6 +812,7 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     }
 
     fun cancelGesture() {
+        inputHandler.removeCallbacks(pressureDeadline)
         removeCallbacks(hold)
         ed.pagePull = PagePull.Idle
         remaining = null

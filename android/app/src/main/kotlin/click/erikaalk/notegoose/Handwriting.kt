@@ -3,19 +3,18 @@ package click.erikaalk.notegoose
 import kotlin.math.*
 
 internal class PressEraser(private val down: Pt, private val radius: Float, sensitivity: Float) {
-    private val threshold = .94f - .005f * sensitivity
+    companion object { const val HOLD_MS = 500L }
+    private val threshold = .85f - sensitivity / 100f
     private var moved = false
-    private var light = false
+    var pressed = false
+        private set
+
     fun accepts(screen: Pt, elapsed: Double, pressure: Float?): Boolean {
         if (moved) return false
         moved = screen.distance(down) > radius
-        if (moved || pressure == null) return false
-        // 提前重按会消耗这次加压，必须明显松力后才能再次触发。
-        if (pressure <= threshold - .1f) light = true
-        if (pressure < threshold) return false
-        val accept = light && elapsed >= .25
-        light = false
-        return accept
+        // 落笔只开始计时。压力在等待期间可以变化，移出范围后本笔始终按书写处理。
+        pressed = !moved && elapsed > 0 && pressure != null && pressure > 0f && pressure >= threshold
+        return pressed && elapsed >= HOLD_MS / 1000.0
     }
 }
 
