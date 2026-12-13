@@ -180,7 +180,7 @@ private fun NotebookApp(desk: Desk, feedback: PenFeedback) {
             }
         }
         CoSnackBarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 82.dp))
-        if (panel != null && panel !in screenPanels) key(panel) { SheetPanel(desk, panel) }
+        if (panel != null && panel !in screenPanels) key(panel) { SheetPanel(desk, panel, feedback) }
         if (ed != null) ed.text?.let { TextPanel(desk, ed, it) }
         Dialogs(desk)
         BackHandler(desk.progress != null) { }

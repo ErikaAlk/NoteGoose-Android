@@ -72,7 +72,7 @@ internal fun RangeControl(label: String, value: Float, min: Float, max: Float, s
 }
 
 @Composable
-internal fun SheetPanel(desk: Desk, panel: Panel) {
+internal fun SheetPanel(desk: Desk, panel: Panel, feedback: PenFeedback) {
     val close = { if (desk.panel == panel) desk.panel = null }
     when (panel) {
         Panel.Create, Panel.Paper, Panel.Insert -> PaperPanel(desk, panel, close)
@@ -109,11 +109,11 @@ internal fun SheetPanel(desk: Desk, panel: Panel) {
             when (panel) {
                 Panel.Tools -> ToolsPanel(desk, ed, close)
                 Panel.Passage -> PassagePanel(ed) { ed.clearPassage(); close() }
-                Panel.Style -> StylePanel(ed, close)
+                Panel.Style -> StylePanel(ed, feedback, close)
                 Panel.Selection -> SelectionPanel(desk, ed, close)
                 Panel.Link -> LinkPanel(ed, close)
                 Panel.Crop -> CropPanel(ed, close)
-            Panel.More -> MorePanel(desk, ed, close)
+                Panel.More -> MorePanel(desk, ed, close)
                 Panel.Layout -> LayoutPanel(ed, close)
                 Panel.Export -> ExportPanel(desk, ed, close)
                 Panel.Audio -> AudioPanel(desk, ed, close)

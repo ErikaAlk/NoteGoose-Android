@@ -9,6 +9,7 @@ import android.os.IBinder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import io.github.yeetingwaterbottle.stylo2.haptics.IPenFeedback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,18 +19,30 @@ import kotlinx.coroutines.withContext
 
 private const val HELPER = "io.github.yeetingwaterbottle.stylo2.haptics"
 
-private val Tool.texture: Int get() = when (this) {
-    Tool.Pencil -> IPenFeedback.PENCIL
-    Tool.Erase, Tool.Partial -> IPenFeedback.ERASER
-    Tool.Ball -> IPenFeedback.BALLPEN
-    Tool.Pen, Tool.Fountain, Tool.Brush, Tool.Line, Tool.Rectangle, Tool.Ellipse, Tool.Ruler -> IPenFeedback.PEN
-    Tool.Marker, Tool.Excerpt -> IPenFeedback.MARKER
-    Tool.Hand, Tool.Image, Tool.Text, Tool.Lasso -> IPenFeedback.STOP
+internal enum class PenTexture(val title: String, val code: Int) {
+    Pencil("铅笔", IPenFeedback.PENCIL), Ball("圆珠笔", IPenFeedback.BALLPEN),
+    Pen("钢笔", IPenFeedback.PEN), Eraser("橡皮", IPenFeedback.ERASER),
+    Marker("荧光笔", IPenFeedback.MARKER), Off("关闭", IPenFeedback.STOP)
 }
+
+internal val Tool.defaultTexture: PenTexture get() = when (this) {
+    Tool.Pencil -> PenTexture.Pencil
+    Tool.Erase, Tool.Partial -> PenTexture.Eraser
+    Tool.Ball -> PenTexture.Ball
+    Tool.Pen, Tool.Fountain, Tool.Brush, Tool.Line, Tool.Rectangle, Tool.Ellipse, Tool.Ruler -> PenTexture.Pen
+    Tool.Marker, Tool.Excerpt -> PenTexture.Marker
+    Tool.Hand, Tool.Image, Tool.Text, Tool.Lasso -> PenTexture.Off
+}
+
+private val Tool.textureTool get() = if (this == Tool.Excerpt) Tool.Marker else this
 
 internal class PenFeedback(private val context: Context, private val scope: CoroutineScope) : ServiceConnection {
     private val target = Intent().setClassName(HELPER, "$HELPER.PenFeedbackService")
     private val prefs = context.getSharedPreferences("pen", Context.MODE_PRIVATE)
+    private val textures = Tool.entries.associateWith { tool ->
+        val key = "texture.${tool.name}"
+        PenTexture.valueOf(checkNotNull(prefs.getString(key, tool.defaultTexture.name)))
+    }.toMutableMap()
     private var bound = false
     private var service: IPenFeedback? = null
     private var current = IPenFeedback.STOP
@@ -44,10 +57,36 @@ internal class PenFeedback(private val context: Context, private val scope: Coro
     var enabled by mutableStateOf(prefs.getBoolean("feedback", true))
         private set
 
+    fun texture(tool: Tool) = textures.getValue(tool.textureTool)
+
+    fun configure(tool: Tool, value: PenTexture) {
+        val target = tool.textureTool
+        require(target.defaultTexture != PenTexture.Off)
+        if (texture(target) == value) return
+        textures[target] = value
+        val key = "texture.${target.name}"
+        prefs.edit {
+            if (value == target.defaultTexture) remove(key) else putString(key, value.name)
+        }
+        if (selected.textureTool == target) refresh()
+    }
+
+    suspend fun markerSupport(): Boolean? {
+        val api = service ?: return null
+        val result = withContext(commands) {
+            if (api.asBinder().isBinderAlive) api.status(IPenFeedback.MARKER) else IPenFeedback.SERVICE_OFF
+        }
+        return when (result) {
+            IPenFeedback.READY -> true
+            IPenFeedback.UNSUPPORTED -> false
+            else -> null
+        }
+    }
+
     fun enable(on: Boolean) {
         if (!on) release()
         enabled = on
-        prefs.edit().putBoolean("feedback", on).apply()
+        prefs.edit { putBoolean("feedback", on) }
         refresh()
     }
 
@@ -122,7 +161,7 @@ internal class PenFeedback(private val context: Context, private val scope: Coro
     fun refresh() {
         val api = service ?: return
         checkStatus?.cancel()
-        val texture = selected.texture
+        val texture = texture(selected).code
         val preselect = enabled && canvas
         checkStatus = scope.launch {
             val code = withContext(commands) {
@@ -145,10 +184,12 @@ internal class PenFeedback(private val context: Context, private val scope: Coro
     }
 
     fun start(tool: Tool) {
-        if (!enabled || !canvas || tool.texture == IPenFeedback.STOP) return
+        if (!enabled || !canvas) return
+        val texture = texture(tool).code
+        if (texture == IPenFeedback.STOP) return
         val api = service ?: return
         if (!api.asBinder().isBinderAlive) return
-        current = tool.texture
+        current = texture
         api.contact(current)
     }
 

@@ -390,12 +390,6 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         stylus = event.isPen(i)
         multi = false
         t0 = event.eventTimeNanos
-        if (stylus) {
-            val device = event.device
-            hasPressure = device?.getMotionRange(MotionEvent.AXIS_PRESSURE) != null
-            hasTilt = device?.getMotionRange(MotionEvent.AXIS_TILT) != null
-            hasOrientation = device?.getMotionRange(MotionEvent.AXIS_ORIENTATION) != null
-        }
         down = event.point(i)
         prev = down
         val touched = pageAt(down)
@@ -437,6 +431,10 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         if (stylus) {
             feedback.start(tool)
             requestUnbufferedDispatch(event)
+            val device = event.device
+            hasPressure = device?.getMotionRange(MotionEvent.AXIS_PRESSURE) != null
+            hasTilt = device?.getMotionRange(MotionEvent.AXIS_TILT) != null
+            hasOrientation = device?.getMotionRange(MotionEvent.AXIS_ORIENTATION) != null
             if (gesture == Gesture.Draw && event.pointerCount == 1) {
                 predictor = MotionPredictor(context).takeIf { it.isPredictionAvailable(event.deviceId, event.source) }
             }

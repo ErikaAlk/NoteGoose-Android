@@ -8,6 +8,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -140,10 +141,15 @@ private fun ColorPicker(selected: String, choose: (String) -> Unit) {
 }
 
 @Composable
-internal fun StylePanel(ed: Editor, close: () -> Unit) {
+internal fun StylePanel(ed: Editor, feedback: PenFeedback, close: () -> Unit) {
     var value by remember { mutableStateOf(ed.style) }
     val tool = value.tool
     val eraser = tool.isEraser
+    var texture by rememberSaveable(tool) { mutableStateOf(feedback.texture(tool)) }
+    val showTexture = feedback.installed && feedback.enabled && tool.defaultTexture != PenTexture.Off
+    val markerSupported by produceState<Boolean?>(null, showTexture) {
+        if (showTexture) this.value = feedback.markerSupport()
+    }
     val stroke = remember(value) {
         if (tool.isPen) {
             val samples = List(81) { i ->
@@ -154,7 +160,11 @@ internal fun StylePanel(ed: Editor, close: () -> Unit) {
             Pen.draw(samples, value, true).path()
         } else null
     }
-    Bottom(tool.title, close, textAction("完成") { ed.configure(value); close() }) {
+    Bottom(tool.title, close, textAction("完成") {
+        ed.configure(value)
+        if (showTexture) feedback.configure(tool, texture)
+        close()
+    }) {
         if (!eraser) {
             Canvas(Modifier.fillMaxWidth().height(73.dp)) {
                 val factor = min(size.width / 320f, size.height / 72f)
@@ -172,6 +182,21 @@ internal fun StylePanel(ed: Editor, close: () -> Unit) {
         }
         RangeControl(if (eraser) "直径" else "粗细", value.width, if (eraser) 2f else .5f, if (eraser) 96f else 40f,
             if (eraser) 1f else .25f, " 磅") { value = value.copy(width = it) }
+        if (showTexture) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                CoText("书写震感")
+                Chips {
+                    for (entry in PenTexture.entries) {
+                        if (entry == PenTexture.Marker && markerSupported != true && texture != entry) continue
+                        CoChip(entry.title, texture == entry, { texture = entry },
+                            enabled = entry != PenTexture.Marker || markerSupported == true, large = false)
+                    }
+                }
+                if (texture == PenTexture.Marker && markerSupported == false) {
+                    Muted("手写笔不支持荧光笔震感，可以选择其他笔型。")
+                }
+            }
+        }
         if (tool.isPen) {
             RangeControl("平滑度", value.smoothing * 100, 0f, 100f, 1f, "%") { value = value.copy(smoothing = it/100) }
             RangeControl("转角保留", value.corner * 100, 0f, 100f, 1f, "%") { value = value.copy(corner = it/100) }
@@ -190,7 +215,7 @@ internal fun StylePanel(ed: Editor, close: () -> Unit) {
             if (tool.isPen) Command(if (value in ed.favorites) "取消收藏" else "收藏笔刷", Symbol.Star, value in ed.favorites) {
                 ed.toggleFavorite(value)
             }
-            Command("恢复默认值", Symbol.Restore) { value = tool.defaults }
+            Command("恢复默认值", Symbol.Restore) { value = tool.defaults; texture = tool.defaultTexture }
         }
     }
 }
