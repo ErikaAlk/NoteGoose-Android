@@ -18,6 +18,11 @@ import click.erikaalk.coloroskit.tokens.CoTokens
 internal enum class Symbol(val line: String, val solid: String? = null) {
     Dock("M3 5H21V19H3ZM3 10H21M8 5V10M13 5V10"),
     Grip("M6 9H18M6 15H18"),
+    Sidebar("M5 4H19Q22 4 22 7V17Q22 20 19 20H5Q2 20 2 17V7Q2 4 5 4ZM9 4V20M5 8H6M5 11H6M5 14H6"),
+    Notebooks("M10 8H20Q22 8 22 10V19Q22 21 20 21H10Q8 21 8 19V10Q8 8 10 8ZM8 16H4Q2 16 2 14V5Q2 3 4 3H15Q17 3 17 5V8"),
+    Read("M12 6Q8 3 2 5V20Q8 18 12 21Q16 18 22 20V5Q16 3 12 6V21"),
+    Up("M5 15L12 8L19 15"), Down("M5 9L12 16L19 9"),
+    AddPage("M6 12V5Q6 2 9 2H14L21 9V19Q21 21 19 21H13M14 2V9H21M2 18H10M6 14V22"),
     Books("M5 3.5H17.5Q20 3.5 20 6V18Q20 20.5 17.5 20.5H5Q3 20.5 3 18V6Q3 3.5 5 3.5ZM7.5 4V20 M11 8H16.5 M11 11H14",
         "M5 3H7V21H5Q2.5 21 2.5 18V6Q2.5 3 5 3ZM8.5 3H18Q21 3 21 6V18Q21 21 18 21H8.5ZM11 7V8.5H17.5V7ZM11 10V11.5H15V10Z"),
     Folder("M3 7V6Q3 4 5 4H9L11.5 6.5H19Q21 6.5 21 8.5V17Q21 20 18 20H6Q3 20 3 17V7ZM3 10H21",
@@ -40,18 +45,19 @@ internal enum class Symbol(val line: String, val solid: String? = null) {
     Bookmark("M6 5Q6 3 8 3H16Q18 3 18 5V21L12 17L6 21Z"),
     Layers("M2 8L12 3L22 8L12 13ZM2 12L12 17L22 12M2 16L12 21L22 16"),
     Paper("M5 3H15L20 8V21H5ZM14 3V9H20 M8 12H16M8 16H16"),
-    Pen("M3 21L5 15L16 4Q17.5 2.5 19 4L20 5Q21.5 6.5 20 8L9 19ZM5 15L9 19M14 6L18 10"),
-    Fountain("M3 21L6 10L14 7L17 10L14 18ZM3 21L9 15M12 14A1.5 1.5 0 1 1 9 14A1.5 1.5 0 1 1 12 14 M13 6L16 3L21 8L18 11"),
+    Pen("M8 2H16V14L13 19H11L8 14ZM8 6H16M8 13H16M12 19V22"),
+    Fountain("M7 2H17V6L21 12L12 22L3 12L7 6ZM7 6H17M12 21V13M13.4 12A1.4 1.4 0 1 1 10.6 12A1.4 1.4 0 1 1 13.4 12"),
     Ball("M3 21L5 19M5 19L7 14L17 4Q19 2 21 5L20 7L10 17ZM7 14L10 17M11 6L14 3L16 5"),
     Brush("M3 20Q5 19 5 16Q6 11 11 14Q14 19 8 20Q5 21 3 20ZM10 12L19 3Q22 2 21 5L13 15"),
     Pencil("M3 21L5 14L16 3L21 8L10 19ZM5 14L10 19M7.5 16.5L18.5 5.5M4 18L6 20"),
-    Marker("M3 18L8 13L7 11L16 2L22 8L13 17L11 16L6 21ZM8 13L11 16 M12 21H21"),
+    Marker("M6 2H18V12L15 16V19L9 22V16L6 12ZM6 11H18M9 16H15"),
     Excerpt("M3 6V3H7 M17 3H21V6 M3 18V21H7 M17 21H21V18 M7 9V7H17V9 M12 7V17 M9 17H15"),
     Cut("M8 7a3 3 0 1 1-6 0a3 3 0 1 1 6 0 M8 17a3 3 0 1 1-6 0a3 3 0 1 1 6 0 M7.5 8.5L21 19 M7.5 15.5L21 5"),
     Erase("M3 14L14 3Q15 2 16 3L21 8Q22 9 21 10L10 21H8L3 16Q2 15 3 14ZM8 9L15 16 M9 21H21"),
     Partial("M3 17L6 14L10 18L7 21H3ZM8 12L10 10M12 8L16 4L20 8L16 12M14 14L12 16M14 21H21"),
     Lasso("M8 16C-1 14 1 4 12 4C25 4 25 17 12 17C6 17 5 12 9 13C13 14 12 21 5 21"),
     Line("M3 20L20 3M3 17V20H6M17 3H20V6"),
+    Shapes("M9 9H21V21H9ZM9 16A7 7 0 1 1 16 9"),
     Rectangle("M3 5H21V19H3Z"), Ellipse("M21 12A9 7 0 1 1 3 12A9 7 0 1 1 21 12"),
     Ruler("M2 15L15 2L22 9L9 22ZM6 11L9 14 M10 7L12 9 M14 3L17 6"),
     Text("M4 7V4H20V7 M12 4V20 M8 20H16"),
@@ -73,11 +79,19 @@ internal enum class Symbol(val line: String, val solid: String? = null) {
 internal val Tool.icon get() = Symbol.valueOf(name)
 
 @Composable
-internal fun Mark(symbol: Symbol, tint: Color = CoTokens.Color.label1.current, filled: Boolean = false, size: Dp = 24.dp) {
+internal fun Mark(symbol: Symbol, tint: Color = CoTokens.Color.label1.current, filled: Boolean = false,
+                  size: Dp = 24.dp, ink: Color? = null) {
     val data = if (filled) symbol.solid ?: symbol.line else symbol.line
     val path = remember(data) { PathParser().parsePathString(data).toPath().apply { fillType = PathFillType.EvenOdd } }
     Canvas(Modifier.size(size)) {
         scale(this.size.width / 24f, pivot = Offset.Zero) {
+            if (ink != null) when (symbol) {
+                Symbol.Pen -> drawLine(ink, Offset(9f, 4f), Offset(15f, 4f), 3f)
+                Symbol.Fountain -> drawLine(ink, Offset(8f, 4f), Offset(16f, 4f), 3f)
+                Symbol.Marker -> drawLine(ink, Offset(7f, 9f), Offset(17f, 9f), 4f)
+                Symbol.Ball -> drawLine(ink, Offset(9f, 15f), Offset(18f, 6f), 4f)
+                else -> Unit
+            }
             if (filled && symbol.solid != null) drawPath(path, tint)
             else drawPath(path, tint, style = Stroke(1.45f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }

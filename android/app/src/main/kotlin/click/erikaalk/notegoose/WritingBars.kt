@@ -12,6 +12,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -24,12 +26,16 @@ import click.erikaalk.coloroskit.coThemeColor
 import click.erikaalk.coloroskit.components.*
 import click.erikaalk.coloroskit.material.CoMaterialSurface
 import click.erikaalk.coloroskit.material.CoSmoothShape
+import click.erikaalk.coloroskit.motion.coTouchMotion
 import click.erikaalk.coloroskit.tokens.CoTokens
 import kotlin.math.*
 
 private val bar = CoTokens.FloatingToolbar
 private val gap = bar.itemGap
-private val cell = bar.height + gap
+internal val dockCell = bar.itemMinWidth + gap
+private val cell = dockCell
+internal val dockHeight = cell + gap * 2
+internal val dockSpacing = gap * 2
 
 internal class MenuAnchors {
     private val items = mutableStateMapOf<String, Rect>()
@@ -43,10 +49,10 @@ internal class MenuAnchors {
 }
 
 @Composable
-internal fun BookTabs(desk: Desk, ed: Editor, modifier: Modifier) {
+internal fun BookTabs(desk: Desk, ed: Editor, anchors: MenuAnchors, modifier: Modifier, add: Boolean = true) {
     val active = ed.book.id
     Row(modifier.fillMaxWidth().height(bar.height).horizontalScroll(rememberScrollState())
-        .padding(horizontal = bar.marginH), horizontalArrangement = Arrangement.spacedBy(gap),
+        .padding(horizontal = gap), horizontalArrangement = Arrangement.spacedBy(gap),
         verticalAlignment = Alignment.CenterVertically) {
         for (id in desk.tabs) {
             val title = if (id == active) ed.book.title else desk.books.find { it.id == id }?.title ?: continue
@@ -58,7 +64,7 @@ internal fun BookTabs(desk: Desk, ed: Editor, modifier: Modifier) {
                 else CoChipTab("关闭标签《$title》", false, { desk.closeTab(id) }, iconOnly = true, icon = { Mark(Symbol.Close, it) })
             }
         }
-        CoChipTab("打开笔记", false, { desk.panel = Panel.Books }, enabled = !desk.audio.recording,
+        if (add) CoChipTab("另开笔记", false, { anchors.toggle(desk, "newTab", Panel.Books) }, anchors.at("newTab"), enabled = !desk.audio.recording,
             iconOnly = true, icon = { Mark(Symbol.Add, it) })
     }
 }
@@ -70,12 +76,12 @@ private fun Strip(vertical: Boolean, modifier: Modifier = Modifier, content: @Co
 }
 
 @Composable
-private fun Surface(modifier: Modifier, vertical: Boolean, content: @Composable () -> Unit) {
-    val radius = with(LocalDensity.current) { (bar.height / 2).toPx() }
+internal fun DockSurface(modifier: Modifier = Modifier, vertical: Boolean = false, content: @Composable () -> Unit) {
+    val radius = with(LocalDensity.current) { (dockHeight / 2).toPx() }
     CoMaterialSurface(
         material = { context, dark -> SystemMaterial.Presets.floatingBar(context, dark).copy(cornerRadiusPx = radius) },
         fallbackColor = CoTokens.Color.surfaceTop.current,
-        shape = CoSmoothShape(bar.height / 2, CoTokens.PopupMenu.cornerWeight),
+        shape = CoSmoothShape(dockHeight / 2, CoTokens.PopupMenu.cornerWeight),
         fallbackElevation = CoTokens.Shadow.FallbackLevel2.elevation,
         fallbackShadowColor = CoTokens.Shadow.FallbackLevel2.color,
         modifier = modifier.pointerInput(Unit) { detectTapGestures { } }
@@ -83,11 +89,16 @@ private fun Surface(modifier: Modifier, vertical: Boolean, content: @Composable 
 }
 
 @Composable
-private fun Button(label: String, icon: Symbol, modifier: Modifier = Modifier,
-                   active: Boolean = false, enabled: Boolean = true, click: () -> Unit) {
-    Box(modifier.size(cell), contentAlignment = Alignment.Center) {
-        CoChipTab(label, active, click, enabled = enabled, iconOnly = true,
-            icon = { Mark(icon, if (active) coThemeColor.primary.current else it) })
+internal fun DockButton(label: String, icon: Symbol, modifier: Modifier = Modifier,
+                        active: Boolean = false, enabled: Boolean = true, ink: Color? = null, click: () -> Unit) {
+    val tint = if (enabled) CoTokens.Color.label1.current else CoTokens.Color.label3.current
+    Box(modifier.size(cell).coTouchMotion(enabled, deform = false, rubber = false)
+        .clip(CoSmoothShape(cell / 2, CoTokens.PopupMenu.cornerWeight))
+        .clickable(enabled = enabled, role = Role.Button, onClick = click)
+        .semantics { contentDescription = label; if (active) selected = true }, contentAlignment = Alignment.Center) {
+        Mark(icon, tint, size = bar.iconSize, ink = ink)
+        if (active) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = gap)
+            .size(bar.iconSize - gap, gap).background(tint, CoSmoothShape(gap, CoTokens.PopupMenu.cornerWeight)))
     }
 }
 
@@ -98,6 +109,8 @@ private fun Along(vertical: Boolean, length: Dp, content: @Composable () -> Unit
     Strip(vertical, if (vertical) Modifier.heightIn(max = limit).verticalScroll(scroll)
         else Modifier.widthIn(max = limit).horizontalScroll(scroll), content)
 }
+
+private fun wholeCells(length: Dp) = cell * (length / cell).toInt().coerceAtLeast(1)
 
 private fun nearest(values: Map<Edge, Float>, previous: Edge?): Edge {
     val best = values.minBy { it.value }
@@ -122,21 +135,15 @@ private fun TrayPlace.offset(room: Offset) = Offset(
     when (edge) { Edge.Top -> 0f; Edge.Bottom -> room.y; else -> y * room.y })
 
 @Composable
-internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, top: Float, bottom: Float) {
+internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, inline: Boolean,
+                         rail: Boolean, tabs: Dp, pagerSpace: PaddingValues, modifier: Modifier,
+                         header: @Composable (@Composable () -> Unit) -> Unit) {
     val w = ed.writing
     val d = LocalDensity.current
-    val ime = WindowInsets.ime.getBottom(d)
-    val edge = w.edge
+    val edge = if (inline) Edge.Top else w.edge
     val vertical = edge.vertical
     var hint by remember { mutableStateOf<Edge?>(null) }
-    val size = cell + gap * 2
-    val tools = listOf(ed.writingPen, Tool.Marker, w.eraser, Tool.Lasso, Tool.Text, Tool.Image,
-        Tool.Line, Tool.Rectangle, Tool.Ellipse, Tool.Ruler) + if (ed.page.pdfIndex != null) listOf(Tool.Excerpt) else emptyList()
-    BoxWithConstraints(Modifier.fillMaxSize().padding(top = with(d) { top.toDp() },
-        bottom = with(d) { max(bottom.roundToInt(), ime).toDp() }).padding(gap)) {
-        val length = if (vertical) maxHeight else maxWidth
-        val narrow = length < cell * (tools.size + 4) + gap * 2
-        val fixed = if (narrow) 4 else 3
+    BoxWithConstraints(modifier) {
         val location = when (edge) {
             Edge.Top -> Alignment.TopCenter
             Edge.Bottom -> Alignment.BottomCenter
@@ -150,7 +157,8 @@ internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, top: Floa
         Box(Modifier.fillMaxSize().onGloballyPositioned { root = it.boundsInRoot().topLeft })
         @Composable fun toolButton(tool: Tool) {
             val key = tool.name
-            Button(tool.title, tool.icon, anchors.at(key), ed.tool == tool) {
+            DockButton(tool.title, tool.icon, anchors.at(key), ed.tool == tool,
+                ink = if (tool.isPen) Color(inkColor(ed.style(tool).color)) else null) {
                 when {
                     ed.tool != tool -> { desk.panel = null; ed.use(tool) }
                     tool == Tool.Lasso || tool == Tool.Text -> { desk.panel = null; ed.use(ed.previousPen) }
@@ -160,8 +168,8 @@ internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, top: Floa
                 }
             }
         }
-        Surface(Modifier.align(location), vertical) {
-            Button("工具栏位置", Symbol.Dock, anchors.at("dock").onGloballyPositioned { handle = it.boundsInRoot().center }
+        @Composable fun handleButton() {
+            DockButton("工具栏位置", Symbol.Dock, anchors.at("dock").onGloballyPositioned { handle = it.boundsInRoot().center }
                 .pointerInput(width, height, edge) {
                     var cursor = Offset.Zero
                     detectDragGestures(onDragStart = { desk.panel = null; cursor = handle - root },
@@ -172,35 +180,72 @@ internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, top: Floa
                             Edge.Top to cursor.y, Edge.Bottom to height - cursor.y), edge)
                     }
                 }) { anchors.toggle(desk, "dock", Panel.Dock) }
-            Button("撤销", Symbol.Undo, enabled = ed.canUndo) { desk.panel = null; ed.undo() }
-            Button("恢复", Symbol.Redo, enabled = ed.canRedo) { desk.panel = null; ed.redo() }
-            if (narrow) toolButton(ed.tool)
-            Along(vertical, length - cell * fixed - gap * 2) {
-                for (tool in tools) if (!narrow || tool != ed.tool) key(tool) { toolButton(tool) }
-                Button("书写工具", Symbol.Tools, anchors.at("tools")) { anchors.toggle(desk, "tools", Panel.Tools) }
+        }
+        @Composable fun tools() {
+            BoxWithConstraints(contentAlignment = Alignment.Center) {
+                val length = if (vertical) maxHeight else maxWidth
+                val brushes = if (length >= cell * 12 + bar.groupGap)
+                    listOf(Tool.Pen, Tool.Ball, Tool.Fountain, ed.writingPen).distinct() else listOf(ed.writingPen)
+                val tools = brushes + Tool.Marker + w.eraser + listOfNotNull(
+                    Tool.Excerpt.takeIf { ed.page.pdfIndex != null }, Tool.Lasso, Tool.Text)
+                val narrow = length < cell * (tools.size + 4) + dockSpacing + gap * 3
+                val pin = narrow && length >= cell * 4 + dockSpacing
+                DockSurface(vertical = vertical) {
+                    handleButton()
+                    if (pin) toolButton(ed.tool)
+                    val room = length - cell * (if (pin) 3 else 2) - dockSpacing
+                    Along(vertical, if (narrow) wholeCells(room) else room) {
+                        for (tool in tools) if (!pin || tool != ed.tool) key(tool) {
+                            if (tool == Tool.Text && !narrow) {
+                                val line = CoTokens.Adaptive.divider
+                                Box(Modifier.padding(gap).then(if (vertical) Modifier.size(bar.iconSize, line)
+                                    else Modifier.size(line, bar.iconSize)).background(CoTokens.Color.divider.current))
+                            }
+                            toolButton(tool)
+                        }
+                        DockButton("图形和尺规", Symbol.Shapes, anchors.at("shapes"), ed.tool.shape != null) {
+                            anchors.toggle(desk, "shapes", Panel.Shapes)
+                        }
+                        if (!pin || ed.tool != Tool.Image) toolButton(Tool.Image)
+                    }
+                    DockButton("书写工具", Symbol.Tools, anchors.at("tools"), desk.panel == Panel.Tools) {
+                        anchors.toggle(desk, "tools", Panel.Tools)
+                    }
+                }
             }
         }
-        val space = size + gap
+        header { if (inline) tools() }
+        if (ed.tool == Tool.Hand) return@BoxWithConstraints
+        val space = dockHeight + dockSpacing
+        val headerHeight = space + tabs
+        val body = Modifier.fillMaxSize().padding(top = headerHeight).padding(pagerSpace)
+        if (!inline) Box(body, contentAlignment = location) { tools() }
         val pad = PaddingValues(start = if (edge == Edge.Left) space else 0.dp,
-            top = if (edge == Edge.Top) space else 0.dp, end = if (edge == Edge.Right) space else 0.dp,
+            top = if (edge == Edge.Top && !inline) space else 0.dp,
+            end = if (edge == Edge.Right) space else 0.dp,
             bottom = if (edge == Edge.Bottom) space else 0.dp)
-        BoxWithConstraints(Modifier.fillMaxSize().padding(pad)) {
+        BoxWithConstraints(body.padding(pad)) {
             val place = w.place
-            val upright = place.vertical
-            val extent = if (upright) maxHeight else maxWidth
-            val compact = w.collapsed || extent < cell * 3 + gap * 2
             val pens = w.group.pens
+            val wideTray = maxWidth >= cell * (pens.size + 2) + dockSpacing
+            val upright = place.vertical && maxHeight >= cell * 2 + dockSpacing &&
+                (w.collapsed || !wideTray || maxHeight >= cell * 4 + dockSpacing)
+            val available = if (rail && upright && place.edge == Edge.Left)
+                (maxHeight - pageRailHeight).coerceAtLeast(0.dp) else maxHeight
+            val extent = wholeCells((if (upright) available else maxWidth) - dockSpacing) + dockSpacing
+            val compact = w.collapsed || extent < cell * 3 + gap * 2
             val count = if (compact) 2 else pens.size + 2
             val long = with(d) { minOf(extent, cell * count + gap * 2).toPx() }
-            val short = with(d) { size.toPx() }
+            val short = with(d) { dockHeight.toPx() }
             val room = Offset(max(0f, constraints.maxWidth - if (upright) short else long),
-                max(0f, constraints.maxHeight - if (upright) long else short))
+                max(0f, with(d) { available.toPx() } - if (upright) long else short))
             var dragging by remember(place, room) { mutableStateOf<Offset?>(null) }
-            val origin = place.offset(room)
+            val origin = if (!upright && place.edge?.vertical == true)
+                Offset(place.offset(room).x, room.y) else place.offset(room)
             val destination = dragging?.let { trayPosition(it, room, place, with(d) { bar.marginH.toPx() }) }
             val position = destination?.offset(room) ?: origin
-            Surface(Modifier.offset { IntOffset(position.x.roundToInt(), position.y.roundToInt()) }, upright) {
-                Button(if (compact) "展开笔盒" else "收起笔盒", Symbol.Grip,
+            DockSurface(Modifier.offset { IntOffset(position.x.roundToInt(), position.y.roundToInt()) }, upright) {
+                DockButton(if (compact) "展开笔盒" else "收起笔盒", Symbol.Grip,
                     Modifier.pointerInput(place, room) {
                         detectDragGestures(onDragStart = { desk.panel = null; dragging = origin },
                             onDragCancel = { dragging = null; hint = null }, onDragEnd = {
@@ -242,7 +287,7 @@ internal fun WritingBars(desk: Desk, ed: Editor, anchors: MenuAnchors, top: Floa
                         }
                     }
                 }
-                if (!compact) Button("整理笔盒", Symbol.Tools, anchors.at("pens")) { anchors.toggle(desk, "pens", Panel.Pens) }
+                if (!compact) DockButton("整理笔盒", Symbol.Tools, anchors.at("pens")) { anchors.toggle(desk, "pens", Panel.Pens) }
             }
         }
         hint?.let {
