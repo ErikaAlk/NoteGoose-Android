@@ -23,4 +23,6 @@ target_sources(ink-window PRIVATE
   "${core}/types/duration.cc" "${core}/types/physical_distance.cc")
 target_include_directories(ink-window PRIVATE "${INK_SOURCE}")
 target_link_libraries(ink-window PRIVATE absl::check absl::statusor absl::status_builder absl::strings absl::str_format)
-target_link_options(ink-window PRIVATE -Wl,-dead_strip)
+if(APPLE)
+  target_link_options(ink-window PRIVATE -Wl,-dead_strip)
+endif()
