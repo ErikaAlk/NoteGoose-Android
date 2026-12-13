@@ -129,6 +129,14 @@ internal fun EditorScreen(desk: Desk, ed: Editor, feedback: PenFeedback, url: (U
                     }
                 }
                 if (visible && live) AudioControls(desk, ed)
+                if (ed.pagePull != PagePull.Idle) {
+                    DockSurface(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                        .padding(bottom = step + toolBottom + dockSpacing)
+                        .semantics { liveRegion = LiveRegionMode.Polite }) {
+                        CoText(if (ed.pagePull == PagePull.Ready) "松开添加新页面" else "继续拉动添加新页面",
+                            Modifier.padding(horizontal = bar.iconSize, vertical = dockSpacing), style = bar.text)
+                    }
+                }
                 EditorMenus(desk, ed, feedback, top, bottom, left, anchors, short)
             }
         }

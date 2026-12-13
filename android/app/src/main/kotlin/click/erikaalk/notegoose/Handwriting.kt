@@ -2,12 +2,13 @@ package click.erikaalk.notegoose
 
 import kotlin.math.*
 
-internal class PressEraser(private val radius: Float, sensitivity: Float) {
+internal class PressEraser(private val down: Pt, private val radius: Float, sensitivity: Float) {
     private val threshold = .94f - .005f * sensitivity
     private var armed = true
-    fun accepts(sample: Sample, start: Pt): Boolean {
-        if (sample.seconds > .32 || sample.point.distance(start) > radius) armed = false
-        return armed && sample.pressure != null && sample.pressure >= threshold
+    fun accepts(screen: Pt, elapsed: Double, pressure: Float?): Boolean {
+        if (!armed) return false
+        if (elapsed > .32 || screen.distance(down) > radius) armed = false
+        return armed && pressure != null && pressure >= threshold
     }
 }
 

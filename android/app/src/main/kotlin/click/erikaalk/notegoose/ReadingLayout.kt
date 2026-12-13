@@ -6,12 +6,29 @@ import kotlin.math.min
 internal enum class ScrollMode(val title: String) { Vertical("纵向连续"), Horizontal("横向连续"), Paged("逐页翻阅") }
 internal enum class Spread(val title: String) { One("单页"), Pair("双页"), Cover("封面单独显示") }
 
+internal enum class PagePull { Idle, Pulling, Ready }
+
+// 只计算本次手势越过页边的距离。缩小纸张后，已有留白不计入拉动量。
+internal fun ScrollMode.pagePull(move: Pt, remaining: Pt, dp: Float): PagePull {
+    val horizontal = this == ScrollMode.Horizontal || this == ScrollMode.Paged && kotlin.math.abs(move.x) > kotlin.math.abs(move.y)
+    val forward = if (horizontal) -move.x else -move.y
+    val across = if (horizontal) move.y else move.x
+    if (forward <= kotlin.math.abs(across)) return PagePull.Idle
+    val distance = forward - max(0f, if (horizontal) remaining.x else remaining.y)
+    return when {
+        distance >= 96 * dp -> PagePull.Ready
+        distance >= 16 * dp -> PagePull.Pulling
+        else -> PagePull.Idle
+    }
+}
+
 // 长文档的绝对位置用 Double 累加。只把相对当前页的距离交给 Android 绘图。
 internal class ReadingLayout(pages: List<Sheet>, val mode: ScrollMode, val spread: Spread) {
     private data class Group(val indices: IntRange, val width: Float, val height: Float, val start: Double)
     private val horizontal = mode == ScrollMode.Horizontal
     private val groups = ArrayList<Group>()
     private val units = IntArray(pages.size)
+    val pageCount get() = units.size
     private val offsets = Array(pages.size) { Pt.Zero }
     private val sizes = pages.map { Pt(it.width, it.height) }
     private val gap = 4f

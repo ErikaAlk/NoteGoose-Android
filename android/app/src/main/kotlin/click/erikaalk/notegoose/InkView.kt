@@ -69,7 +69,7 @@ private class VisiblePaper(val sheet: Sheet, val assets: PageAssets, painter: Pa
     }
 }
 
-private class InkView(context: Context, private val ed: Editor, private val feedback: PenFeedback) : View(context) {
+internal class InkView(context: Context, private val ed: Editor, private val feedback: PenFeedback) : View(context) {
     private val dp = resources.displayMetrics.density
     private val painter = PageDrawing()
     private val visiblePapers = mutableMapOf<String, VisiblePaper>()
@@ -109,7 +109,7 @@ private class InkView(context: Context, private val ed: Editor, private val feed
     private var contactPosition = -1
     private var tapTime = -1L
     private var dragging = false
-    private var overscroll = 0f
+    private var remaining: Pt? = null
     private var pointer = -1
     private var stylus = false
     private var hasPressure = false
@@ -170,6 +170,8 @@ private class InkView(context: Context, private val ed: Editor, private val feed
              openUrl: (Uri) -> Unit, dismissMenu: () -> Boolean) {
         val reset = positionKey != position || paper.id != page.id || paper.map.mapping != page.map.mapping || this.layout !== layout
         val reflow = this.top != top || this.bottom != bottom
+        val appended = !reflow && positionKey == position && paper === page && ed.index == this.layout.pageCount - 1 &&
+            layout.pageCount == this.layout.pageCount + 1
         if (reset || this.style != style || this.finger != finger || paper !== page && gesture != Gesture.Idle) {
             cancelGesture()
         }
@@ -190,7 +192,8 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         this.dismissMenu = dismissMenu
         isClickable = style.tool == Tool.Hand
         contentDescription = "笔记画布，第${ed.index+1}页，${style.tool.title}"
-        if (reset || reflow) layoutPage(ed.anchor?.takeIf { it.pageID == page.id } ?: ed.target)
+        if (appended) refreshAfterAppend()
+        else if (reset || reflow) layoutPage(ed.anchor?.takeIf { it.pageID == page.id } ?: ed.target)
         else updateSelectionFrame()
         invalidate()
     }
@@ -214,13 +217,24 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         layoutPage(ed.anchor ?: ed.target)
     }
 
+    private fun fitScale(group: BoxPt): Float {
+        val margin = 24f
+        return min(max(1f, width - dp * min(margin, width / dp * .35f)) / group.width,
+            max(1f, height - top - bottom - min(dp * margin, (height - top - bottom) * .35f)) / group.height)
+    }
+
+    private fun refreshAfterAppend() {
+        if (width == 0 || height == 0) return
+        fling.forceFinished(true)
+        fit = fitScale(layout.spreadBounds(ed.index))
+        updateViewport(follow = false)
+    }
+
     private fun layoutPage(at: Anchor?, fitWidth: Boolean = at == null && layout.mode == ScrollMode.Vertical) {
         if (width == 0 || height == 0) return
         fling.forceFinished(true)
         val group = layout.spreadBounds(ed.index)
-        val margin = 24f
-        fit = min(max(1f, width - dp * min(margin, width / dp * .35f)) / group.width,
-            max(1f, height - top - bottom - min(dp * margin, (height - top - bottom) * .35f)) / group.height)
+        fit = fitScale(group)
         // 纵向连续阅读从页首开始。已保存的位置与整页显示使用各自的锚点。
         if (fitWidth) {
             zoom = min(width / group.width, fit * 12f)
@@ -279,6 +293,10 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         }
         origin = Pt(limit(origin.x, limits.x, limits.width, mid.x, width.toFloat()),
             limit(origin.y, limits.y, limits.height, mid.y, max(1f, height - top - bottom)))
+        updateViewport(follow)
+    }
+
+    private fun updateViewport(follow: Boolean) {
         val viewport = boxOf(local(Pt.Zero), local(Pt(width.toFloat(), height.toFloat())))
         val visible = layout.visible(ed.index, viewport)
         ed.visible = visible
@@ -327,6 +345,7 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
             if (Option.DoubleFinger !in ed.writing.options || dismissing || multi) return false
+            remaining = null
             if (zoom > fit * 1.2f) layoutPage(null, fitWidth = false) else zoomAt(Pt(e.x, e.y), 2f)
             return true
         }
@@ -471,7 +490,6 @@ private class InkView(context: Context, private val ed: Editor, private val feed
             rememberPosition()
         }
         dragging = false
-        overscroll = 0f
         tapTime = event.downTime
         contactPage = paper
         contactPosition = positionKey
@@ -507,6 +525,10 @@ private class InkView(context: Context, private val ed: Editor, private val feed
             else -> Gesture.Place
         }
         if (gesture == Gesture.Navigate) {
+            if (!dismissing && !stylus && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && ed.canPullPage(paper)) {
+                val spread = layout.spreadBounds(ed.index)
+                remaining = screen(Pt(spread.right, spread.bottom)) - Pt(width.toFloat(), height - bottom)
+            }
             if (!dismissing) taps.onTouchEvent(event)
             return
         }
@@ -515,12 +537,11 @@ private class InkView(context: Context, private val ed: Editor, private val feed
             selected = emptySet()
         }
         if (stylus) {
-            feedback.start(tool)
             requestUnbufferedDispatch(event)
             val device = event.device
             hasPressure = device?.getMotionRange(MotionEvent.AXIS_PRESSURE) != null
             if (gesture == Gesture.Draw && hasPressure && Option.Pressure in ed.writing.options)
-                pressure = PressEraser(min(2f, 4 * dp / zoom), ed.writing.sensitivity)
+                pressure = PressEraser(down, 4 * dp, ed.writing.sensitivity)
             hasTilt = device?.getMotionRange(MotionEvent.AXIS_TILT) != null
             hasOrientation = device?.getMotionRange(MotionEvent.AXIS_ORIENTATION) != null
             if (gesture == Gesture.Draw && event.pointerCount == 1) {
@@ -528,23 +549,34 @@ private class InkView(context: Context, private val ed: Editor, private val feed
             }
         }
         track(event, i)
+        if (stylus) feedback.start(actual.tool)
     }
 
-    private fun addSamples(event: MotionEvent, i: Int, target: MutableList<Sample>, history: Boolean) {
+    private fun addSamples(event: MotionEvent, i: Int, target: MutableList<Sample>, history: Boolean,
+                           gate: PressEraser? = null): Boolean {
+        var activated = false
         for (h in (if (history) 0 else event.historySize)..event.historySize) {
             val past = h < event.historySize
             fun axis(a: Int) = if (past) event.getHistoricalAxisValue(a, i, h) else event.getAxisValue(a, i)
             val time = if (past) event.getHistoricalEventTimeNanos(h) else event.eventTimeNanos
-            val point = paper.bounds.clamp(local(Pt(axis(MotionEvent.AXIS_X), axis(MotionEvent.AXIS_Y))))
-            val before = target.lastOrNull()
+            val screen = Pt(axis(MotionEvent.AXIS_X), axis(MotionEvent.AXIS_Y))
+            val elapsed = (time - t0) / 1_000_000_000.0
             val pressure = if (stylus && hasPressure) axis(MotionEvent.AXIS_PRESSURE).coerceIn(0f, 1f) else null
+            // 用屏幕位移识别点压，避免笔尖移出纸面后仍被视为停在页边。
+            if (!activated && gate?.accepts(screen, elapsed, pressure) == true) {
+                activated = true
+                target.clear()
+            }
+            val point = paper.bounds.clamp(local(screen))
+            val before = target.lastOrNull()
             val altitude = if (stylus && hasTilt) 90.radians - axis(MotionEvent.AXIS_TILT).coerceIn(0f, 90.radians) else null
             val orientation = if (stylus && hasOrientation) axis(MotionEvent.AXIS_ORIENTATION) - 90.radians else null
             if (before?.point == point && before.pressure == pressure && before.altitude == altitude &&
                 before.azimuth == orientation) continue
-            val seconds = max((time - t0) / 1_000_000_000.0, (before?.seconds ?: -.0001) + .0001)
+            val seconds = max(elapsed, (before?.seconds ?: -.0001) + .0001)
             target += Sample(point, seconds, pressure, altitude, orientation)
         }
+        return activated
     }
 
     private fun track(event: MotionEvent, i: Int) {
@@ -556,13 +588,9 @@ private class InkView(context: Context, private val ed: Editor, private val feed
                 if (dragging || p.distance(down) > slop) {
                     origin += p - if (dragging) prev else down
                     dragging = true
-                    val goal = origin
-                    val index = ed.index
                     position()
-                    if (index == ed.index && ed.page === ed.book.pages.last()) {
-                        val clipped = origin - goal
-                        overscroll += if (layout.mode == ScrollMode.Horizontal) clipped.x else clipped.y
-                    }
+                    if (contactPage !== ed.page) remaining = null
+                    ed.pagePull = remaining?.let { layout.mode.pagePull(p - down, it, dp) } ?: PagePull.Idle
                 }
             }
             Gesture.Draw -> {
@@ -573,16 +601,19 @@ private class InkView(context: Context, private val ed: Editor, private val feed
                     return
                 }
                 val before = raw.size
-                addSamples(event, i, raw, true)
-                val gate = pressure
-                if (gate != null && event.actionMasked != MotionEvent.ACTION_UP &&
-                    event.actionMasked != MotionEvent.ACTION_POINTER_UP &&
-                    (before until raw.size).any { gate.accepts(raw[it], anchor) }) {
+                val gate = when (event.actionMasked) {
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> null
+                    else -> pressure
+                }
+                if (addSamples(event, i, raw, true, gate)) {
                     removeCallbacks(hold)
                     predictor = null
+                    pressure = null
                     actual = ed.style(ed.writing.eraser)
-                    feedback.stop()
-                    feedback.start(actual.tool)
+                    if (before > 0) {
+                        feedback.stop()
+                        feedback.start(actual.tool)
+                    }
                     gesture = Gesture.Erase
                     updateErase()
                     invalidate()
@@ -640,12 +671,13 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         when (gesture) {
             Gesture.Passage -> ed.range = TextRange(paper.id, anchor, last, finished = true)
             Gesture.Draw -> if (raw.isNotEmpty()) {
-                val geometry = Pen.draw(raw, actual, true)
-                val ink = geometry.stroke(raw, actual)
-                ed.add(ink)
-                formed?.let { ed.convert(ink, it) }
-                if (formed == null && paper.pdfIndex == null && last.y >= paper.height - 12 &&
-                    anchor.y < paper.height - 12) ed.continuePage(ed.page, Option.Continue)
+                ed.finishStroke(raw, actual, formed)
+                if (layout !== ed.layout) {
+                    // 续页只扩展书写区域，保留原页屏幕位置。同一帧的下一笔可以立即落下。
+                    layout = ed.layout
+                    paper = ed.page
+                    refreshAfterAppend()
+                }
             }
             Gesture.Shape -> paper.shapeLayer(actual, anchor, last)?.let { ed.add(it) }
             Gesture.Erase -> preview?.let {
@@ -669,11 +701,9 @@ private class InkView(context: Context, private val ed: Editor, private val feed
                 val horizontal = layout.mode == ScrollMode.Horizontal
                 val delta = if (horizontal || layout.mode == ScrollMode.Paged && abs(move.x) > abs(move.y)) move.x else move.y
                 val next = layout.neighbour(ed.index, if (delta < 0) 1 else -1)
-                val end = screen(Pt(paper.width, paper.height))
-                val past = if (horizontal) width - end.x else height - bottom - end.y
-                if (!multi && !dismissing && delta < -dp * 96 && next == null && contactPage === ed.page &&
-                    (past + overscroll >= dp * 64 || layout.mode == ScrollMode.Paged && zoom <= fit * 1.05f)) {
-                    ed.continuePage(paper, Option.Swipe)
+                if (!multi && ed.pagePull == PagePull.Ready && next == null && contactPage === ed.page) {
+                    fling.forceFinished(true)
+                    ed.pullPage(paper)
                 } else if (layout.mode == ScrollMode.Paged && zoom <= fit * 1.05f && abs(delta) > dp * 72 && next != null)
                     ed.go(next)
             }
@@ -707,6 +737,8 @@ private class InkView(context: Context, private val ed: Editor, private val feed
             if (action == MotionEvent.ACTION_POINTER_DOWN) {
                 if (gesture != Gesture.Navigate) cancelGesture()
                 gesture = Gesture.Navigate
+                ed.pagePull = PagePull.Idle
+                remaining = null
                 multi = true
                 pointer = event.getPointerId(0)
                 focus = (event.point(0) + event.point(1)) * .5f
@@ -753,6 +785,8 @@ private class InkView(context: Context, private val ed: Editor, private val feed
 
     fun cancelGesture() {
         removeCallbacks(hold)
+        ed.pagePull = PagePull.Idle
+        remaining = null
         pressure = null
         formed = null
         outline = null

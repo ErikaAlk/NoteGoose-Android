@@ -2,6 +2,7 @@ package click.erikaalk.notegoose
 
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.view.MotionEvent
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -13,6 +14,8 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDoc
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 import java.io.File
 
 class NotebookIntegrityTest {
@@ -157,15 +160,40 @@ class NotebookIntegrityTest {
             reopened.go(0, view)
             reopened.writing.option(Option.Continue, true)
             reopened.writing.option(Option.Swipe, true)
-            reopened.continuePage(page, Option.Continue)
-            reopened.continuePage(page, Option.Swipe)
+            fun line(vararg heights: Float) = reopened.finishStroke(heights.mapIndexed { i, y ->
+                Sample(Pt(50f + 30f * i, y * page.height), .05 * i, null, null, null)
+            }, pen, null)
+            line(.59f, .59f)
+            assertEquals(1, reopened.book.pages.size)
+            val prior = reopened.page
+            line(.2f, .6f, .3f)
+            reopened.pullPage(prior)
             assertEquals(2, lib.read(book.id).pages.size)
-            assertEquals(0f, requireNotNull(reopened.anchor).point.y, .001f)
-            assertTrue(reopened.page.dark)
+            assertEquals(view, reopened.anchor)
+            assertEquals(page.id, reopened.page.id)
+            assertTrue(reopened.book.pages.last().dark)
+            assertEquals(page.paper, reopened.book.pages.last().paper)
+            assertTrue(reopened.book.pages.last().layers.isEmpty())
+            line(.8f, .8f)
+            assertEquals(2, reopened.book.pages.size)
+            reopened.undo()
+            reopened.undo()
+            assertEquals(2, lib.read(book.id).pages.size)
+            assertEquals(1, reopened.page.layers.size)
             reopened.undo()
             assertEquals(view, reopened.anchor)
             assertEquals(1, lib.read(book.id).pages.size)
             reopened.redo()
+            reopened.redo()
+            assertEquals(2, reopened.page.layers.size)
+            reopened.go(1, view.copy(pageID = reopened.book.pages.last().id))
+            reopened.writing.option(Option.Continue, false)
+            line(.9f, .9f)
+            assertEquals(2, reopened.book.pages.size)
+            reopened.pullPage(reopened.page)
+            assertEquals(3, lib.read(book.id).pages.size)
+            assertEquals(0f, requireNotNull(reopened.anchor).point.x, .001f)
+            reopened.undo()
             val manual = view.copy(point = Pt(180f, 230f), zoom = 2f)
             reopened.go(0, manual)
             reopened.add(requireNotNull(reopened.page.shapeLayer(Tool.Line.defaults, Pt(33f, 66f), Pt(72f, 66f))))
@@ -187,6 +215,58 @@ class NotebookIntegrityTest {
         assertEquals(Edge.Left, corner.edge)
     }
 
+    @Test fun consecutiveStrokesAtPageEnd(): Unit = cache.stage { temp ->
+        Library(temp.resolve("连续书写")).use { lib ->
+            val book = lib.importBook(Book.create("连续书写", listOf(Sheet.blank("blank.v1"))))
+            val settings = "continuous-" + book.id
+            val ed = lib.edit(book, settings)
+            ed.writing.option(Option.Free, false)
+            ed.finger(true)
+            val context = instrument.targetContext
+            val scale = 1f / context.resources.displayMetrics.density
+            ed.go(0, Anchor(ed.page.id, ed.page.bounds.center, scale))
+            val scope = MainScope()
+            lateinit var canvas: InkView
+            fun refresh() = canvas.show(ed.page, emptyMap(), ed.layout, ed.style, ed.positionKey,
+                ed.selection, ed.finger, false, null, 0f, 0f, 0, 0, { error("意外打开链接") }, { false })
+            instrument.runOnMainSync {
+                canvas = InkView(context, ed, PenFeedback(context, scope))
+                refresh()
+                canvas.layout(0, 0, 700, 1500)
+                fun line(y: Float) {
+                    val start = android.os.SystemClock.uptimeMillis()
+                    fun send(action: Int, elapsed: Long, x: Float) {
+                        val event = MotionEvent.obtain(start, start + elapsed, action, x, y, 0)
+                        canvas.onTouchEvent(event)
+                        event.recycle()
+                    }
+                    send(MotionEvent.ACTION_DOWN, 0, 180f)
+                    send(MotionEvent.ACTION_MOVE, 10, 290f)
+                    send(MotionEvent.ACTION_UP, 20, 410f)
+                }
+                line(900f)
+                line(960f)
+                refresh()
+                line(1020f)
+                canvas.cancelGesture()
+            }
+            val pages = lib.read(book.id).pages
+            assertEquals(2, pages.size)
+            assertEquals(3, pages.first().layers.size)
+            assertTrue(pages.last().layers.isEmpty())
+            assertEquals(421f, requireNotNull(ed.anchor).point.y, .01f)
+            repeat(4) { ed.undo() }
+            instrument.runOnMainSync { refresh() }
+            assertEquals(1, ed.book.pages.size)
+            ed.redo()
+            instrument.runOnMainSync { refresh() }
+            assertEquals(2, ed.book.pages.size)
+            assertEquals(421f, requireNotNull(ed.anchor).point.y, .01f)
+            scope.cancel()
+            instrument.targetContext.deleteSharedPreferences(settings)
+        }
+    }
+
     @Test fun wideArrowAndHold() {
         val page = Sheet.blank("blank.v1")
         val arrow = listOf(Pt(50f,200f), Pt(450f,200f), Pt(380f,235f), Pt(450f,200f), Pt(380f,165f))
@@ -201,11 +281,33 @@ class NotebookIntegrityTest {
         assertEquals(Tool.Rectangle, recognize(corners, 24f)?.tool)
         val circle = (0..60).map { Pt(60f, 0f).rotate((6 * it).radians) }
         assertEquals(Tool.Ellipse, recognize(circle, 24f)?.tool)
-        val gate = PressEraser(2f, 20f)
-        val hard = Sample(Pt.Zero, .12, .95f, null, null)
-        assertTrue(PressEraser(2f, 20f).accepts(hard, Pt.Zero))
-        assertFalse(gate.accepts(hard.copy(point = Pt(4f, 0f)), Pt.Zero))
-        assertFalse(gate.accepts(hard, Pt.Zero))
+    }
+
+    @Test fun pressAtStrokeStart() {
+        val down = Pt(1072f, 500f)
+        fun press(sensitivity: Float = 20f) = PressEraser(down, 12f, sensitivity)
+        val gate = press()
+        assertFalse(gate.accepts(down, .01, .3f))
+        assertTrue(gate.accepts(Pt(1074f, 501f), .12, .95f))
+        val moving = press()
+        assertFalse(moving.accepts(Pt(1132f, 500f), .12, .95f))
+        assertFalse(moving.accepts(down, .15, .95f))
+        assertFalse(press().accepts(down, .4, .95f))
+        assertFalse(press().accepts(down, .12, .72f))
+        assertTrue(press(60f).accepts(down, .12, .72f))
+        assertFalse(press(100f).accepts(down, .12, null))
+    }
+
+    @Test fun pullToAppend() {
+        val mode = ScrollMode.Vertical
+        val remaining = Pt(0f, 300f)
+        assertEquals(PagePull.Idle, mode.pagePull(Pt(0f, -300f), remaining, 2f))
+        assertEquals(PagePull.Pulling, mode.pagePull(Pt(0f, -410f), remaining, 2f))
+        assertEquals(PagePull.Ready, mode.pagePull(Pt(0f, -500f), remaining, 2f))
+        assertEquals(PagePull.Idle, mode.pagePull(Pt(540f, -500f), remaining, 2f))
+        assertEquals(PagePull.Idle, mode.pagePull(Pt(0f, -10f), Pt(0f, -500f), 2f))
+        assertEquals(PagePull.Ready, ScrollMode.Horizontal.pagePull(Pt(-200f, 20f), Pt.Zero, 2f))
+        assertEquals(PagePull.Ready, ScrollMode.Paged.pagePull(Pt(-200f, 20f), remaining, 2f))
     }
 
     @Test fun nativeInkAndExchange() = cache.stage { temp ->
