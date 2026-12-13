@@ -45,7 +45,7 @@ internal data class Take(val clip: Fields, val cues: List<Fields>) {
         val pages = book.pages.associateBy { it.id }
         val points = cues.mapNotNull {
             val page = pages[it.text("page")] ?: return@mapNotNull null
-            val stroke = it.opt("stroke")?.takeIf { id -> page.layers.any { layer -> layer.id == id } }
+            val stroke = it.opt("stroke")?.takeIf { id -> page.layers.any { layer -> layer.cueID == id } }
             val time = it.dict("time")
             it.update("stroke" to stroke, "time" to time.update("offsetMS" to time.long("offsetMS").coerceAtMost(duration)))
         }

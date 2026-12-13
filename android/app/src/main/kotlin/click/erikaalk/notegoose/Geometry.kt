@@ -253,8 +253,13 @@ internal fun shape(kind: String, a: Pt, b: Pt) = Path().apply {
     }
 }
 
+internal fun Fields.validShapeEndpoints(): Boolean {
+    val a = dict("start").origin
+    val b = dict("end").origin
+    return if (text("kind") == "line") a != b else a.x != b.x && a.y != b.y
+}
+
 internal fun Sheet.shapeLayer(style: BrushStyle, start: Pt, end: Pt): Layer? {
-    val line = style.tool.shape == "line"
     val size = visibleBounds.size
     val radius = style.width.toDouble() / 2
     if (min(size.x, size.y) < style.width) return null
@@ -262,9 +267,9 @@ internal fun Sheet.shapeLayer(style: BrushStyle, start: Pt, end: Pt): Layer? {
         p.y.toDouble().coerceIn(radius, size.y - radius))
     val a = point(start)
     val b = point(end)
-    if (a == b || !line && (a.x == b.x || a.y == b.y)) return null
     return Layer(Kind.Shape, fields("id" to uuid(), "kind" to requireNotNull(style.tool.shape),
         "lineWidth" to style.width, "color" to style.color, "start" to a.record(), "end" to b.record()))
+        .takeIf { it.data.validShapeEndpoints() }
 }
 
 private fun Layer.geometry(): Path {
@@ -277,10 +282,14 @@ private fun Layer.geometry(): Path {
     }
     val path = Path()
     val box = if (kind == Kind.Shape) {
-        val a = data.dict("start").point
-        val b = data.dict("end").point
-        check(linePaint(data.float("lineWidth"), 0).getFillPath(shape(data.text("kind"), a, b), path))
-        boxOf(a, b)
+        val a = data.dict("start").origin
+        val b = data.dict("end").origin
+        val delta = b - a
+        // 在局部坐标下描边，避免平移时相邻端点被舍入成同一个位置。
+        val local = shape(data.text("kind"), Pt.Zero, Pt(delta.x.toFloat(), delta.y.toFloat()))
+        check(linePaint(data.float("lineWidth"), 0).getFillPath(local, path))
+        path.offset(a.x.toFloat(), a.y.toFloat())
+        boxOf(data.dict("start").point, data.dict("end").point)
     } else data.dict("frame").box.also { path.addRect(it.rect, Path.Direction.CW) }
     val angle = data.float("rotation")
     if (angle != 0f) path.transform(Transform.around(box.center, angle = angle).matrix)
@@ -307,7 +316,7 @@ internal fun sweepPath(points: List<Pt>, diameter: Float): Path {
     return Path().also { check(linePaint(diameter, 0).getFillPath(trail, it)) }
 }
 
-private fun Path.contours(): List<List<Pt>> {
+internal fun Path.contours(): List<List<Pt>> {
     val points = approximate(.08f)
     val parts = mutableListOf<List<Pt>>()
     var ring = mutableListOf<Pt>()
@@ -325,11 +334,14 @@ private fun Path.contours(): List<List<Pt>> {
     return parts
 }
 
+internal fun Sheet.erasable(layer: Layer, partial: Boolean) =
+    (layer.kind == Kind.Ink || !partial && layer.kind == Kind.Shape) && layer.id !in locked
+
 internal fun Sheet.erase(path: Path, partial: Boolean): Sheet {
     val area = path.box()
     var changed = false
     val next = layers.mapNotNull { layer ->
-        if (layer.kind != Kind.Ink || layer.id in locked || !area.overlaps(layer.bounds) ||
+        if (!erasable(layer, partial) || !area.overlaps(layer.bounds) ||
             !path.intersects(layer.path)) return@mapNotNull layer
         changed = true
         if (!partial) return@mapNotNull null

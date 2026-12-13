@@ -70,7 +70,7 @@ private val notices = mapOf(
 )
 
 @Composable
-internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () -> Unit) {
+internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, docked: Boolean = false, close: () -> Unit) {
     var notice by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedNotice = notice
     val state = key(selectedNotice) { rememberLazyListState() }
@@ -112,7 +112,7 @@ internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () 
         }
     }
     if (panel == Panel.Pages && ed != null) {
-        PageGrid(desk, ed, close)
+        PageGrid(desk, ed, docked, close)
         return
     }
     val actions = when {
@@ -226,10 +226,10 @@ internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () 
                         val name = "${layers.size-i} · ${layer.title}"
                         CoCardRow(CoCardPosition.Full, onClick = {
                             if (!locked) {
+                                ed.center(layer.bounds.center, ed.anchor?.zoom ?: 0f)
                                 ed.use(Tool.Lasso)
                                 ed.selection = setOf(layer.id)
-                                close()
-                                desk.panel = Panel.Selection
+                                if (!docked) close()
                             }
                         }) {
                             Mark(when (layer.kind) {
@@ -265,7 +265,7 @@ internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () 
                         CoCardRow(CoCardPosition.Full, onClick = {
                             val point = sheet.original.into(sheet.map.mapping)(mark.dict("point").point)
                             ed.go(index, Anchor(sheet.id, point, mark.float("zoom"), mark.dict("alignment").point))
-                            close()
+                            if (!docked) close()
                         }) {
                             CoText(mark.text("title"), Modifier.weight(1f), maxLines = 1)
                             Muted("第${index+1}页")
@@ -284,7 +284,7 @@ internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () 
                                 val point = header.optional("point")?.point
                                 val mapped = point?.let { p -> header.optional("mapping")?.mapping?.into(sheet.map.mapping)?.invoke(p) ?: p }
                                 ed.go(index, mapped?.let { Anchor(sheet.id, it, 0f) })
-                                close()
+                                if (!docked) close()
                             })
                     }
                 }
@@ -302,7 +302,7 @@ internal fun Section(desk: Desk, panel: Panel, feedback: PenFeedback, close: () 
                             onClick = {
                                 val page = ed.book.pages[hit.page]
                                 ed.go(hit.page, hit.boxes.firstOrNull()?.let { Anchor(page.id, it.center, 2f) }, hit.boxes)
-                                close()
+                                if (!docked) close()
                             })
                     }
                 }
@@ -322,7 +322,7 @@ private fun Blank(text: String) {
 }
 
 @Composable
-private fun PageGrid(desk: Desk, ed: Editor, close: () -> Unit) {
+private fun PageGrid(desk: Desk, ed: Editor, docked: Boolean, close: () -> Unit) {
     val state = rememberLazyGridState(ed.index)
     val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -357,7 +357,7 @@ private fun PageGrid(desk: Desk, ed: Editor, close: () -> Unit) {
             itemsIndexed(pages, key = { _, page -> page.id }) { i, page ->
                 var menu by remember { mutableStateOf(false) }
                 CoCardRow(CoCardPosition.Full, onClick = {
-                    if (choosing) toggle(page.id) else { ed.go(i); close() }
+                    if (choosing) toggle(page.id) else { ed.go(i); if (!docked) close() }
                 }, onLongClick = { if (choosing) toggle(page.id) else menu = true }) {
                     Column {
                         PagePreview(desk, ed.book, page, Modifier.fillMaxWidth().aspectRatio(.85f))

@@ -22,8 +22,8 @@ class NotebookIntegrityTest {
         instrument.context.assets.open(name).use { source -> outputStream().use { source.copyTo(it) } }
     }
 
-    private fun Library.edit(book: Book) = Editor(book, position(book.id),
-        instrument.targetContext.getSharedPreferences("integrity-editor", 0), history(book.id),
+    private fun Library.edit(book: Book, settings: String = "integrity-editor") = Editor(book, position(book.id),
+        instrument.targetContext.getSharedPreferences(settings, 0), history(book.id),
         ::save, { editor, redo -> editor.replayed(replay(editor.book, redo)) },
         { id, anchor -> remember(id, anchor.record()) }) { page, ink ->
         assertTrue(idPattern.matches(page))
@@ -36,6 +36,176 @@ class NotebookIntegrityTest {
     private fun Sheet.textBox(value: String): Layer {
         val edit = TextEdit(this, Pt(20f, 30f))
         return checkNotNull(edit.composeText(edit.body.value.edit(value), edit.format.value, this, edit.width.floatValue))
+    }
+
+    @Test fun classroomHistory() = cache.stage { temp ->
+        val dir = temp.resolve("书写")
+        Library(dir).use { lib ->
+            val book = lib.importBook(Book.create("方格", listOf(Sheet.blank("grid.v1"))))
+            val ed = lib.edit(book)
+            val view = Anchor(ed.page.id, Pt(120f, 330f), 3f)
+            ed.go(0, view)
+            ed.paper(Ruling(Paper.Grid), true)
+            assertTrue(lib.read(book.id).pages.single().dark)
+            ed.undo()
+            assertFalse(ed.page.dark)
+            assertEquals(view, ed.anchor)
+            ed.redo()
+            val pen = Tool.Pen.defaults.copy(width = .45f / MM_PER_POINT, color = "#FFFFFF")
+            val points = listOf(Pt(32f, 80f), Pt(100f, 81f), Pt(230f, 80f))
+            val samples = points.mapIndexed { i, p -> Sample(p, i * .06, null, null, null) }
+            val ink = Pen.draw(samples, pen, true).stroke(samples, pen)
+            ed.add(ink)
+            ed.selection = setOf(ink.id)
+            assertTrue(ed.recognizeSelected())
+            val line = ed.page.layers.single()
+            assertEquals(Kind.Shape, line.kind)
+            val path = sweepPath(listOf(Pt(100f, 80f)), 3f / MM_PER_POINT)
+            assertSame(ed.page, ed.page.erase(path, true))
+            ed.lock(setOf(line.id), true)
+            assertSame(ed.page, ed.page.erase(path, false))
+            ed.undo()
+            ed.erase(ed.page.erase(path, false), samples, Tool.Erase.defaults)
+            assertTrue(lib.read(book.id).pages.single().layers.isEmpty())
+            ed.undo()
+            assertEquals(line.id, ed.page.layers.single().id)
+            ed.undo()
+            assertEquals(ink.data.plist, ed.page.layers.single().data.plist)
+            ed.redo()
+            ed.redo()
+            ed.undo()
+            ed.book.validate()
+            val editable = temp.resolve("课堂.ngexport")
+            Exchange.export(ed.book, dir, editable)
+            assertTrue(Exchange.importBook(editable, temp.resolve("导入")).pages.single().dark)
+            com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(instrument.targetContext)
+            val pdf = temp.resolve("方格.pdf")
+            ed.book.print(dir, listOf(0), pdf)
+            val printed = pdf.pdfBook(dir, "导出")
+            val page = printed.pages.single()
+            assertEquals(595f, page.width, .001f)
+            val image = page.render(dir, printed, 2526)
+            val scale = image.width / page.width
+            fun brightness(x: Int, y: Int) = android.graphics.Color.red(image.getPixel(x, y))
+            assertTrue(brightness(20, 20) < 60)
+            assertTrue(brightness((100 * scale).toInt(), (80 * scale).toInt()) > 210)
+            fun grid(index: Int): Int {
+                val x = (18 * index * scale).toInt()
+                val center = (x-3..x+3).maxBy { brightness(it, 20) }
+                assertTrue(brightness(center, 20) > brightness(center - 4, 20) + 15)
+                return center
+            }
+            assertEquals(63.5f, (grid(11) - grid(1)) / scale * MM_PER_POINT, .13f)
+            image.recycle()
+            lib.verifyIndex()
+        }
+    }
+
+    @Test fun thinShapeScale() = cache.stage { temp ->
+        Library(temp.resolve("缩放")).use { lib ->
+            val page = Sheet.blank("blank.v1")
+            val thin = requireNotNull(page.shapeLayer(Tool.Rectangle.defaults.copy(width = 1f),
+                Pt(300f, 300f), Pt(300.00003f, 450f)))
+            val ed = lib.edit(lib.importBook(Book.create("矩形", listOf(page.adding(thin)))))
+            ed.selection = setOf(thin.id)
+            ed.transformSelected(Transform.around(Pt(299.5f,299.5f), scale = .1f))
+            val stored = lib.read(ed.book.id).pages.single().layers.single()
+            assertNotEquals(stored.data.dict("start").number("x"), stored.data.dict("end").number("x"))
+            assertEquals(.1f, stored.data.float("lineWidth"), .00001f)
+            assertFalse(stored.path.isEmpty)
+            ed.book.validate()
+            ed.rotatePage(90)
+            val rotated = lib.read(ed.book.id)
+            assertEquals(90, rotated.pages.single().rotation)
+            assertFalse(rotated.pages.single().layers.single().path.isEmpty)
+            rotated.validate()
+            ed.undo()
+            val shape = requireNotNull(page.shapeLayer(Tool.Rectangle.defaults.copy(width = 1f),
+                Pt(4f, 300f), Pt(4.0000005f, 450f)))
+            val copy = ObjectCopy(listOf(shape))
+            ed.paste(copy.layers, shape.bounds.center + Pt(16f, 16f), copy.request(ed.page))
+            assertEquals(2, ed.page.layers.size)
+            lib.read(ed.book.id).validate()
+            ed.undo()
+        }
+    }
+
+    @Test fun trayAndContinuation() = cache.stage { temp ->
+        Library(temp.resolve("分页")).use { lib ->
+            val book = lib.importBook(Book.create("笔盒", listOf(Sheet.blank("grid.v1", dark = true))))
+            val other = lib.importBook(Book.create("另一本", listOf(Sheet.blank("ruled.v1"))))
+            val settings = "tray-" + book.id
+            val ed = lib.edit(book, settings)
+            val w = ed.writing
+            val group = w.group
+            ed.pick(group.pens.last())
+            val pen = ed.style
+            ed.use(Tool.Marker)
+            ed.use(ed.writingPen)
+            ed.configure(pen.copy(width = 2.5f))
+            assertEquals(group.pens.first(), w.group.pens.first())
+            val second = lib.edit(other, settings)
+            second.pick(second.writing.group.pens.first())
+            val reopened = lib.edit(lib.read(book.id), settings)
+            assertEquals(group.pens.last().id, reopened.writing.current?.id)
+            assertEquals(pen.color, reopened.style.color)
+            assertEquals(2.5f, reopened.style.width, .001f)
+            reopened.configure(pen)
+            val page = reopened.page
+            val view = Anchor(page.id, Pt(60f, 815f), 3f)
+            reopened.arrange(ScrollMode.Horizontal, Spread.One)
+            reopened.go(0, view)
+            reopened.writing.option(Option.Continue, true)
+            reopened.writing.option(Option.Swipe, true)
+            reopened.continuePage(page, Option.Continue)
+            reopened.continuePage(page, Option.Swipe)
+            assertEquals(2, lib.read(book.id).pages.size)
+            assertEquals(0f, requireNotNull(reopened.anchor).point.y, .001f)
+            assertTrue(reopened.page.dark)
+            reopened.undo()
+            assertEquals(view, reopened.anchor)
+            assertEquals(1, lib.read(book.id).pages.size)
+            reopened.redo()
+            val manual = view.copy(point = Pt(180f, 230f), zoom = 2f)
+            reopened.go(0, manual)
+            reopened.add(requireNotNull(reopened.page.shapeLayer(Tool.Line.defaults, Pt(33f, 66f), Pt(72f, 66f))))
+            reopened.go(1)
+            reopened.undo()
+            assertEquals(manual, reopened.anchor)
+            reopened.use(Tool.Marker)
+            reopened.use(Tool.Hand)
+            assertEquals(Tool.Marker, lib.edit(lib.read(book.id), settings).previousPen)
+            instrument.targetContext.deleteSharedPreferences(settings)
+        }
+        val offset = androidx.compose.ui.geometry.Offset(120f, 0f)
+        val room = androidx.compose.ui.geometry.Offset(320f, 0f)
+        val free = trayPosition(offset, room, TrayPlace(), 16f)
+        assertNull(free.edge)
+        assertTrue(free.vertical)
+        val corner = trayPosition(androidx.compose.ui.geometry.Offset.Zero,
+            androidx.compose.ui.geometry.Offset(320f, 640f), TrayPlace(), 16f)
+        assertEquals(Edge.Left, corner.edge)
+    }
+
+    @Test fun wideArrowAndHold() {
+        val page = Sheet.blank("blank.v1")
+        val arrow = listOf(Pt(50f,200f), Pt(450f,200f), Pt(380f,235f), Pt(450f,200f), Pt(380f,165f))
+        val fit = requireNotNull(recognize(arrow, 160f))
+        assertTrue(fit.arrow)
+        val layer = requireNotNull(fit.layer(page, "blue.v1", 48f))
+        assertTrue(layer.data.dict("brush").number("width") <= 40.0)
+        assertEquals(48f, layer.data.dict("brush").float("width") * layer.transform.scale, .001f)
+        Book.create("箭头", listOf(page.adding(layer))).validate()
+        assertNull(recognize(listOf(Pt.Zero, Pt(12f, 0f)), 24f))
+        val corners = listOf(Pt.Zero, Pt(120f,0f), Pt(120f,60f), Pt(0f,60f), Pt.Zero)
+        assertEquals(Tool.Rectangle, recognize(corners, 24f)?.tool)
+        val circle = (0..60).map { Pt(60f, 0f).rotate((6 * it).radians) }
+        assertEquals(Tool.Ellipse, recognize(circle, 24f)?.tool)
+        val gate = PressEraser(2f, 20f)
+        val hard = Sample(Pt.Zero, .12, .95f, null, null)
+        assertTrue(PressEraser(2f, 20f).accepts(hard, Pt.Zero))
+        assertFalse(gate.accepts(hard.copy(point = Pt(4f, 0f)), Pt.Zero))
+        assertFalse(gate.accepts(hard, Pt.Zero))
     }
 
     @Test fun nativeInkAndExchange() = cache.stage { temp ->

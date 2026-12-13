@@ -3,7 +3,12 @@ package click.erikaalk.notegoose
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,6 +21,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import click.erikaalk.coloroskit.CoText
@@ -25,11 +33,14 @@ import kotlin.math.*
 
 @Composable
 internal fun ToolsPanel(desk: Desk, ed: Editor, close: () -> Unit) {
-    Bottom("书写工具", close) {
-        if (ed.favorites.isNotEmpty()) {
+    var section by remember { mutableIntStateOf(0) }
+    MenuContent {
+        CoSegmentedButton(listOf("工具", "笔刷", "选项"), section, { section = it }, Modifier.fillMaxWidth(), tiny = true)
+        if (section == 1 && ed.favorites.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (preset in ed.favorites) {
-                    CoChip("${preset.tool.title} · ${preset.width}", ed.style == preset, {
+                    CoChip("${preset.tool.title} · ${millimeters(preset.width)}", ed.style == preset, {
+                        ed.writing.choose(null)
                         ed.use(preset.tool)
                         ed.configure(preset)
                         close()
@@ -37,9 +48,14 @@ internal fun ToolsPanel(desk: Desk, ed: Editor, close: () -> Unit) {
                 }
             }
         }
-        for (tools in listOf(Tool.entries.filter { it.isPen },
-            listOf(Tool.Erase, Tool.Partial, Tool.Lasso, Tool.Text, Tool.Image),
-            listOf(Tool.Line, Tool.Rectangle, Tool.Ellipse, Tool.Ruler, Tool.Hand))) {
+        val groups = when (section) {
+            1 -> listOf(Tool.entries.filter { it.isPen })
+            0 -> listOf(
+                listOf(Tool.Erase, Tool.Partial, Tool.Lasso, Tool.Text, Tool.Image),
+                listOf(Tool.Line, Tool.Rectangle, Tool.Ellipse, Tool.Ruler, Tool.Hand))
+            else -> emptyList()
+        }
+        for (tools in groups) {
             Chips {
                 for (tool in tools) Command(tool.title, tool.icon, ed.tool == tool) {
                     val same = ed.tool == tool
@@ -53,12 +69,13 @@ internal fun ToolsPanel(desk: Desk, ed: Editor, close: () -> Unit) {
             }
         }
         Chips {
-            if (ed.page.pdfIndex != null) Command("选择文字", Symbol.Excerpt, ed.tool == Tool.Excerpt) {
+            if (section == 0 && ed.page.pdfIndex != null) Command("选择文字", Symbol.Excerpt, ed.tool == Tool.Excerpt) {
                 ed.use(Tool.Excerpt)
                 close()
             }
-            if (ed.tool.isPen || ed.tool.isEraser || ed.tool.shape != null)
+            if (section == 1 && (ed.tool.isPen || ed.tool.isEraser || ed.tool.shape != null))
                 Command("笔刷设置", Symbol.Tools) { desk.panel = Panel.Style }
+            if (section != 2) return@Chips
             Command("收藏的元素", Symbol.Star) { desk.showElements() }
             if (desk.clipboard.isNotEmpty()) {
                 Command("粘贴", Symbol.Copy) {
@@ -73,8 +90,12 @@ internal fun ToolsPanel(desk: Desk, ed: Editor, close: () -> Unit) {
             }
             Command("图层", Symbol.Layers) { desk.panel = Panel.Layers }
         }
-        RowOption("手指书写", ed.finger) { desk.writingSettings(finger = it) }
-        RowOption("书写放大镜", ed.magnifier) { desk.writingSettings(magnifier = it) }
+        if (section == 2) {
+            RowOption("手指书写", ed.finger) { desk.writingSettings(finger = it) }
+            RowOption("书写放大镜", ed.magnifier) { desk.writingSettings(magnifier = it) }
+            for (option in listOf(Option.Shape, Option.Force, Option.DoublePen))
+                RowOption(option.title, option in ed.writing.options) { ed.writing.option(option, it) }
+        }
     }
 }
 
@@ -83,45 +104,63 @@ internal fun PassagePanel(ed: Editor, close: () -> Unit) {
     val context = LocalContext.current
     val selection = requireNotNull(ed.passage)
     val marker = ed.style(Tool.Marker)
-    var color by remember { mutableStateOf(marker.color) }
-    Bottom("PDF 文字", close, textAction("标注") {
+    var choosing by remember { mutableStateOf(false) }
+    fun highlight(color: String) {
         require(selection.page == ed.page.id)
         ed.configure(marker.copy(color = color))
         ed.add(selection.highlight(color), selection)
         close()
-    }) {
-        CoText(selection.text, style = CoTokens.Type.bodyXL)
-        Command("复制文字", Symbol.Copy) {
+    }
+    BackHandler(choosing) { choosing = false }
+    if (choosing) MenuContent {
+        ColorPicker(marker.color, ed, back = { choosing = false }, choose = ::highlight)
+    } else Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = CoTokens.FloatingToolbar.backgroundInset)) {
+        MenuAction("复制文字") {
             context.getSystemService(ClipboardManager::class.java)
                 .setPrimaryClip(ClipData.newPlainText("PDF 文字", selection.text))
             close()
         }
-        ColorPicker(color) { color = it }
+        MenuAction("标注") { highlight(marker.color) }
+        MenuAction("颜色") { choosing = true }
+        MenuAction("取消", click = close)
     }
 }
 
 @Composable
-private fun Dot(color: String) {
-    Canvas(Modifier.size(18.dp)) { drawCircle(Color(inkColor(color))) }
+internal fun Dot(color: String) {
+    val border = CoTokens.Color.label3.current
+    Canvas(Modifier.size(18.dp)) {
+        drawCircle(border)
+        drawCircle(Color(inkColor(color)), radius = size.minDimension / 2 - 1.dp.toPx())
+    }
 }
 
 @Composable
-private fun ColorPicker(selected: String, choose: (String) -> Unit) {
+internal fun ColorPicker(selected: String, editor: Editor? = null, back: (() -> Unit)? = null, choose: (String) -> Unit) {
     var custom by remember { mutableStateOf(false) }
-    var hex by remember(selected) { mutableStateOf("#%06X".format(inkColor(selected) and 0xffffff)) }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp),
+    var hex by remember(selected, custom) { mutableStateOf("#%06X".format(inkColor(selected) and 0xffffff)) }
+    if (custom && editor != null) DisposableEffect(editor) {
+        editor.colorInput = true
+        onDispose { editor.colorInput = false }
+    }
+    BackHandler(custom) { custom = false }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        for ((key, title) in palette) {
-            CoChipTab(title, selected == key, { choose(key); custom = false }, iconOnly = true, icon = { Dot(key) })
+        if (back != null) MenuAction("返回", click = back)
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((key, title) in palette) {
+                CoChipTab(title, selected == key, { choose(key); custom = false }, iconOnly = true, icon = { Dot(key) })
+            }
         }
-        CoChip("自定义", custom, { custom = !custom }, large = false, leading = { Dot(selected) })
+        CoChip(if (custom) "取消" else "自定义", custom, { custom = !custom }, large = false, leading = { Dot(selected) })
     }
     if (custom) {
         val valid = hex.matches(Regex("#[0-9a-fA-F]{6}"))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             CoTextField(hex, { hex = it.trim() }, Modifier.weight(1f), label = "颜色代码",
                 error = if (valid) null else "请输入 # 和六位十六进制色值")
-            CoButton("应用", { choose(hex.uppercase()) }, size = CoButtonSize.Small, enabled = valid)
+            CoButton("应用", { choose(hex.uppercase()); custom = false }, size = CoButtonSize.Small, enabled = valid)
         }
         if (valid) {
             val color = inkColor(hex)
@@ -140,6 +179,202 @@ private fun ColorPicker(selected: String, choose: (String) -> Unit) {
     }
 }
 
+internal const val MM_PER_POINT = 25.4f / 72f
+internal fun millimeters(points: Float) = "%.2f 毫米".format(points * MM_PER_POINT)
+
+@Composable
+private fun WidthControl(style: BrushStyle, preview: ((Float?) -> Unit)? = null, change: (BrushStyle) -> Unit) {
+    val eraser = style.tool.isEraser
+    val minimum = if (eraser) .71f else .18f
+    val maximum = if (eraser) 33.86f else 14.11f
+    val value = style.width * MM_PER_POINT
+    fun adjust(mm: Float) {
+        val rounded = (mm * 100).roundToInt() / 100f
+        change(style.copy(width = rounded.coerceIn(minimum, maximum) / MM_PER_POINT))
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        CoChipTab("减小 0.01 毫米", false, { adjust(value - .01f) }, iconOnly = true,
+            icon = { Mark(Symbol.Prev, it) }, enabled = value > minimum)
+        Box(Modifier.weight(1f)) {
+            RangeControl(if (eraser) "直径" else "粗细", value, minimum, maximum, .01f, " 毫米",
+                preview = preview, update = ::adjust)
+        }
+        CoChipTab("增大 0.01 毫米", false, { adjust(value + .01f) }, iconOnly = true,
+            icon = { Mark(Symbol.Next, it) }, enabled = value < maximum)
+    }
+}
+
+@Composable
+internal fun PenOrganizer(desk: Desk, ed: Editor, close: () -> Unit) {
+    val w = ed.writing
+    val group = w.group
+    val pens = group.pens
+    val current = w.current?.takeIf { it.style.tool == ed.previousPen }
+    fun move(index: Int, to: Int) {
+        if (index == to || to !in pens.indices) return
+        w.update(pens.toMutableList().apply { add(to, removeAt(index)) })
+    }
+    MenuContent("整理笔盒", close) {
+        Chips {
+            for (item in w.groups) CoChip(item.title, item == group, {
+                ed.pick(w.switch(item))
+                close()
+            })
+        }
+        Chips {
+            Command("复制分组", Symbol.Copy) {
+                desk.prompt = Prompt("分组名称", "${group.title}副本") { ed.pick(w.duplicate(it)) }
+            }
+            Command("重命名", Symbol.Text) {
+                desk.prompt = Prompt("分组名称", group.title) { w.update(pens, it) }
+            }
+            Command("移除分组", Symbol.Trash, enabled = w.groups.size > 1) {
+                desk.confirm = Confirm("移除${group.title}", "组内的笔将一同移除，已写下的笔迹会保留。", "移除", true) {
+                    ed.pick(w.remove())
+                }
+            }
+        }
+        for ((index, pen) in pens.withIndex()) key(pen.id) {
+            var target by remember { mutableStateOf<Int?>(null) }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Box(Modifier.size(CoTokens.FloatingToolbar.height).semantics { contentDescription = "拖动排序" }
+                    .pointerInput(pens) {
+                        var shift = 0f
+                        detectDragGestures(onDragStart = { shift = 0f }, onDragCancel = { target = null },
+                            onDragEnd = { target?.let { move(index, it) }; target = null }) { change, delta ->
+                            change.consume()
+                            shift += delta.y
+                            target = (index + (shift / size.height).roundToInt()).coerceIn(pens.indices)
+                        }
+                    }, contentAlignment = Alignment.Center) { Mark(Symbol.Grip) }
+                CoChip(target?.let { "移至第${it + 1}位" } ?: "${pen.style.tool.title} ${millimeters(pen.style.width)}",
+                    pen == current, { ed.pick(pen); close() }, Modifier.weight(1f), leading = { Dot(pen.style.color) })
+                CoChipTab("上移", false, { move(index, index - 1) }, enabled = index > 0,
+                    iconOnly = true, icon = { Mark(Symbol.Prev, it) })
+                CoChipTab("下移", false, { move(index, index + 1) }, enabled = index < pens.lastIndex,
+                    iconOnly = true, icon = { Mark(Symbol.Next, it) })
+            }
+        }
+        Chips {
+            Command(if (current == null) "加入当前笔" else "复制当前笔", Symbol.Add) {
+                val copy = PenSlot(uuid(), current?.style ?: ed.style(ed.previousPen))
+                w.update(pens + copy)
+                ed.pick(copy)
+            }
+            if (current != null) Command("移除当前笔", Symbol.Trash, enabled = pens.size > 1) {
+                desk.confirm = Confirm("移除当前笔", "此笔的设置将从笔盒中移除，已写下的笔迹会保留。", "移除", true) {
+                    w.update(pens - current)
+                    ed.pick(w.group.pens.first())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun NumericWidth(ed: Editor, back: () -> Unit) {
+    val style = ed.style
+    val range = if (style.tool.isEraser) .71f..33.86f else .18f..14.11f
+    var input by remember { mutableStateOf("%.2f".format(java.util.Locale.ROOT, style.width * MM_PER_POINT)) }
+    val value = input.toFloatOrNull()?.takeIf { it in range && input.matches(Regex("[0-9]+([.][0-9]{1,2})?")) }
+    MenuContent("输入毫米数", back, textAction("应用", value != null) {
+        ed.configure(style.copy(width = requireNotNull(value) / MM_PER_POINT))
+        back()
+    }) {
+        CoTextField(input, { input = it.trim() }, Modifier.fillMaxWidth(), label = "毫米",
+            error = if (value == null) "请输入 ${range.start} 至 ${range.endInclusive}，最多两位小数" else null)
+    }
+}
+
+@Composable
+internal fun QuickStyle(desk: Desk, ed: Editor) {
+    val style = ed.style
+    val tool = style.tool
+    MenuContent {
+        if (tool.isEraser) {
+            CoSegmentedButton(listOf("整笔橡皮", "局部橡皮"), if (tool == Tool.Erase) 0 else 1,
+                { ed.use(if (it == 0) Tool.Erase else Tool.Partial); desk.panel = null }, Modifier.fillMaxWidth(), tiny = true)
+            val w = ed.writing
+            for (option in listOf(Option.Return, Option.Pressure))
+                RowOption(option.title, option in w.options) { w.option(option, it) }
+            if (Option.Pressure in w.options)
+                RangeControl("压感灵敏度", w.sensitivity, 0f, 100f, 1f, "%", preview = {}, update = w::sensitivity)
+        } else ColorPicker(style.color, ed) {
+            ed.configure(style.copy(color = it))
+            desk.panel = null
+        }
+        var preview by remember(style) { mutableStateOf<Float?>(null) }
+        if (tool.isPen) BrushPreview(preview?.let { style.copy(width = it / MM_PER_POINT) } ?: style)
+        WidthControl(style, { preview = it }, ed::configure)
+        Chips {
+            val sizes = when {
+                tool.isEraser -> listOf(3f, 6f, 10f)
+                tool == Tool.Marker -> listOf(2f, 4f, 6f)
+                else -> listOf(.3f, .45f, .7f)
+            }
+            for (preset in sizes) {
+                CoChip("%.2f 毫米".format(preset), abs(style.width * MM_PER_POINT - preset) < .0001f,
+                    { ed.configure(style.copy(width = preset / MM_PER_POINT)); desk.panel = null }, large = false)
+            }
+            Command("输入数值", Symbol.Text) { desk.panel = Panel.Width }
+            if (tool.isPen) Command(if (style in ed.favorites) "取消收藏" else "收藏笔刷",
+                Symbol.Star, style in ed.favorites) { ed.toggleFavorite(style) }
+            Command("高级设置", Symbol.Tools) { desk.panel = Panel.BrushDetails }
+        }
+    }
+}
+
+@Composable
+private fun BrushPreview(value: BrushStyle, trial: Boolean = false) {
+    val tool = value.tool
+    var input by remember { mutableStateOf(emptyList<Sample>()) }
+    val stroke = remember(value, input) {
+        if (tool.isPen) {
+            val samples = input.ifEmpty { List(81) { i ->
+                val t = i / 80f
+                Sample(Pt(22f + t * 276f, 36f - 15f * sin(4f * PI.toFloat() * t)),
+                    i / 150.0, .25f + .75f * sin(PI.toFloat() * t), 1f, 0f)
+            } }
+            Pen.draw(samples, value, true).path()
+        } else null
+    }
+    val writing = if (!trial || !tool.isPen) Modifier else Modifier.semantics { contentDescription = "试写区" }
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                val start = awaitFirstDown()
+                val factor = min(size.width / 320f, size.height / 72f)
+                if (factor <= 0f) return@awaitEachGesture
+                val shift = (size.width - 320f * factor) / 2
+                val samples = mutableListOf<Sample>()
+                var point = start
+                while (point.pressed) {
+                    point.consume()
+                    val p = point.position
+                    samples.add(Sample(Pt((p.x - shift) / factor, p.y / factor),
+                        (point.uptimeMillis - start.uptimeMillis) / 1000.0,
+                        point.pressure.coerceIn(0f, 1f), null, null))
+                    input = samples.toList()
+                    point = awaitPointerEvent().changes.firstOrNull { it.id == start.id } ?: break
+                }
+            }
+        }
+    Canvas(Modifier.fillMaxWidth().height(if (trial) CoTokens.FloatingToolbar.minHeight else CoTokens.FloatingToolbar.height)
+        .clipToBounds().then(writing)) {
+        val color = Color(inkColor(value.color))
+        drawRect(if (color.red + color.green + color.blue > 2.35f) Color.DarkGray else Color.White)
+        val factor = min(size.width / 320f, size.height / 72f)
+        if (stroke != null) drawIntoCanvas {
+            val c = it.nativeCanvas
+            c.save()
+            c.translate((size.width - 320f * factor) / 2, 0f)
+            c.scale(factor, factor)
+            c.drawPath(stroke, inkPaint(value.color, value.tool.brushKind))
+            c.restore()
+        } else drawLine(color, Offset(size.width * .12f, center.y),
+            Offset(size.width * .88f, center.y), value.width * factor, StrokeCap.Round)
+    }
+}
+
 @Composable
 internal fun StylePanel(ed: Editor, feedback: PenFeedback, close: () -> Unit) {
     var value by remember { mutableStateOf(ed.style) }
@@ -150,38 +385,16 @@ internal fun StylePanel(ed: Editor, feedback: PenFeedback, close: () -> Unit) {
     val markerSupported by produceState<Boolean?>(null, showTexture) {
         if (showTexture) this.value = feedback.markerSupport()
     }
-    val stroke = remember(value) {
-        if (tool.isPen) {
-            val samples = List(81) { i ->
-                val t = i / 80f
-                Sample(Pt(22f + t * 276f, 36f - 15f * sin(4f * PI.toFloat() * t)),
-                    i / 150.0, .25f + .75f * sin(PI.toFloat() * t), 1f, 0f)
-            }
-            Pen.draw(samples, value, true).path()
-        } else null
-    }
-    Bottom(tool.title, close, textAction("完成") {
+    MenuContent(tool.title, close, textAction("完成") {
         ed.configure(value)
         if (showTexture) feedback.configure(tool, texture)
         close()
     }) {
         if (!eraser) {
-            Canvas(Modifier.fillMaxWidth().height(73.dp)) {
-                val factor = min(size.width / 320f, size.height / 72f)
-                if (stroke != null) drawIntoCanvas {
-                    val c = it.nativeCanvas
-                    c.save()
-                    c.translate((size.width - 320f * factor) / 2, 0f)
-                    c.scale(factor, factor)
-                    c.drawPath(stroke, inkPaint(value.color, value.tool.brushKind))
-                    c.restore()
-                } else drawLine(Color(inkColor(value.color)), Offset(size.width * .12f, center.y),
-                    Offset(size.width * .88f, center.y), value.width * factor, StrokeCap.Round)
-            }
+            BrushPreview(value, trial = true)
             ColorPicker(value.color) { value = value.copy(color = it) }
         }
-        RangeControl(if (eraser) "直径" else "粗细", value.width, if (eraser) 2f else .5f, if (eraser) 96f else 40f,
-            if (eraser) 1f else .25f, " 磅") { value = value.copy(width = it) }
+        WidthControl(value) { value = it }
         if (showTexture) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CoText("书写震感")
@@ -221,52 +434,12 @@ internal fun StylePanel(ed: Editor, feedback: PenFeedback, close: () -> Unit) {
 }
 
 @Composable
-internal fun SelectionPanel(desk: Desk, ed: Editor, close: () -> Unit) {
-    val items = ed.selected
-    if (items.isEmpty()) { LaunchedEffect(Unit) { close() }; return }
-    val box = items.bounds()
-    val text = items.singleOrNull()?.takeIf { it.kind == Kind.Text }
-    Bottom("已选 ${items.size} 项", close) {
-        Chips {
-            if (text != null) Command("编辑文字", Symbol.Text) { close(); ed.text = TextEdit(ed.page, box.center, text) }
-            Command("复制", Symbol.Copy) { desk.copySelection(ed); close() }
-            Command("剪切", Symbol.Cut) { desk.copySelection(ed, cut = true); close() }
-            Command("收藏元素", Symbol.Star) { close(); desk.favoritePrompt(items) }
-            Command("创建副本", Symbol.Add) {
-                val copy = ObjectCopy(items)
-                ed.paste(copy.layers, box.center + Pt(16f, 16f), copy.request(ed.page))
-                close()
-            }
-            Command("锁定", Symbol.Lock) { ed.lock(ed.selection, true); close() }
-            Command("链接", Symbol.Link) { desk.panel = Panel.Link }
-        }
-        Chips {
-            Command("缩小", Symbol.Zoom, enabled = max(box.width, box.height) > 8f) {
-                ed.transformSelected(Transform.around(box.center, scale = 1 / 1.2f))
-            }
-            Command("放大", Symbol.Zoom, enabled = box.width * 1.2f <= ed.page.width && box.height * 1.2f <= ed.page.height) {
-                ed.transformSelected(Transform.around(box.center, scale = 1.2f))
-            }
-            Command("向左旋转", Symbol.Rotate) { ed.transformSelected(Transform.around(box.center, angle = (-15).radians)) }
-            Command("向右旋转", Symbol.Rotate) { ed.transformSelected(Transform.around(box.center, angle = 15.radians)) }
-            Command("移到顶层", Symbol.Layers) { ed.order(true); close() }
-            Command("移到底层", Symbol.Layers) { ed.order(false); close() }
-        }
-        items.firstOrNull { it.kind != Kind.Image }?.let { first ->
-            ColorPicker(first.data.opt(first.colorKey) ?: "graphite.v1", ed::recolor)
-        }
-        val clip = ed.book.cues.firstOrNull { it.opt("stroke") in ed.selection }?.dict("time")
-        if (clip != null && !desk.audio.recording) {
-            val track = ed.book.audio.single { it.id == clip.text("clip") }
-            Command("从这里播放录音", Symbol.Play) { close(); desk.play(ed, track, clip.long("offsetMS")) }
-        }
-        CoButton("删除所选内容", { ed.deleteSelected(); close() }, Modifier.fillMaxWidth(), CoButtonType.Transparent,
-            textColor = CoTokens.Color.error.current)
-    }
-}
-
-@Composable
 internal fun LinkPanel(ed: Editor, close: () -> Unit) {
+    val initial = remember(ed) { ed.selection }
+    if (initial != ed.selection) {
+        LaunchedEffect(Unit) { close() }
+        return
+    }
     val previous = ed.selected.firstOrNull()?.data?.optional("link")
     val target = previous?.optional("page")?.opt("_0")
     var web by remember { mutableStateOf(previous?.optional("web")?.dict("_0")?.opt("relative") ?: "https://") }
@@ -276,7 +449,8 @@ internal fun LinkPanel(ed: Editor, close: () -> Unit) {
     val address = Uri.parse(web)
     val valid = if (mode == 0) number != null && number in 1..ed.book.pages.size
         else address.scheme in setOf("http", "https") && !address.host.isNullOrBlank()
-    Bottom("链接", close, textAction("完成", valid) {
+    MenuContent("链接", close, textAction("完成", valid) {
+        if (ed.selection != initial) return@textAction
         val link = if (mode == 0) fields("page" to fields("_0" to ed.book.pages[checkNotNull(number)-1].id))
             else fields("web" to fields("_0" to fields("relative" to web)))
         ed.link(link)
@@ -285,7 +459,7 @@ internal fun LinkPanel(ed: Editor, close: () -> Unit) {
         CoSegmentedButton(listOf("笔记页面", "网址"), mode, { mode = it }, Modifier.fillMaxWidth())
         if (mode == 0) CoTextField(index, { index = it }, Modifier.fillMaxWidth(), label = "页码")
         else CoTextField(web, { web = it.trim() }, Modifier.fillMaxWidth(), label = "网址")
-        if (previous != null) CoButton("移除链接", { ed.link(null); close() },
+        if (previous != null) CoButton("移除链接", { if (ed.selection == initial) ed.link(null); close() },
             Modifier.fillMaxWidth(), CoButtonType.Secondary)
     }
 }

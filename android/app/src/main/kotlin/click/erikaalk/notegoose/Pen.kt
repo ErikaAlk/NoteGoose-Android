@@ -25,13 +25,14 @@ internal enum class Tool(val title: String, val brushKind: String? = null, val n
         Marker -> BrushStyle(this, 12f, "yellow.v1", aspect = 1f)
         Fountain -> BrushStyle(this, 4f, smoothing = .72f, velocity = 0f, corner = 1f, curve = .85f,
             angle = -PI.toFloat()/5, aspect = .86f, taper = .12f)
-        Erase, Partial -> BrushStyle(this, 24f)
+        Erase, Partial -> BrushStyle(this, 3f / MM_PER_POINT)
         else -> BrushStyle(this, 3f)
     }
 }
 
 internal val palette = linkedMapOf(
-    "graphite.v1" to "石墨黑", "blue.v1" to "靛蓝", "red.v1" to "朱红", "green.v1" to "松绿",
+    "graphite.v1" to "石墨黑", "#FFFFFF" to "白色", "blue.v1" to "靛蓝", "red.v1" to "朱红", "green.v1" to "松绿",
+    "#67DB9A" to "浅绿", "#FFE575" to "浅黄", "#FF7777" to "浅红", "#6BB6FF" to "天蓝", "#C58900" to "金黄",
     "yellow.v1" to "明黄", "#9044BC" to "紫色", "#EF762D" to "橙色", "#008C91" to "青色",
     "#C54286" to "玫红", "#79818C" to "灰色"
 )

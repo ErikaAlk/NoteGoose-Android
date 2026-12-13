@@ -1,11 +1,14 @@
 package click.erikaalk.notegoose
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.motionEventSpy
+import android.view.MotionEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -56,26 +59,51 @@ internal fun RowOption(name: String, selected: Boolean, change: (Boolean) -> Uni
     }
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun RangeControl(label: String, value: Float, min: Float, max: Float, step: Float, unit: String = "",
+                          readout: String? = null,
+                          preview: ((Float?) -> Unit)? = null,
                           update: (Float) -> Unit) {
+    var dragging by remember { mutableStateOf(false) }
+    var staged by remember { mutableStateOf<Float?>(null) }
+    var epoch by remember { mutableIntStateOf(0) }
+    val shown = staged ?: value
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             CoText(label, Modifier.weight(1f))
-            Muted(if (step >= 1f) "${value.roundToInt()}$unit" else "%.2f%s".format(value, unit))
+            Muted(readout ?: if (step >= 1f) "${shown.roundToInt()}$unit" else "%.2f%s".format(shown, unit))
         }
         val steps = ((max - min) / step).roundToInt().coerceAtLeast(1)
-        CoSeekBar(((value - min) / (max-min)).coerceIn(0f, 1f),
-            { update((min + (it * steps).roundToInt() * step).coerceIn(min, max)) },
-            Modifier.fillMaxWidth().semantics { contentDescription = label }, steps = steps)
+        key(epoch) {
+            val touch = if (preview == null) Modifier else Modifier.motionEventSpy { event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> dragging = true
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (event.actionMasked == MotionEvent.ACTION_UP) staged?.let(update)
+                        dragging = false
+                        preview(null)
+                        staged = null
+                        epoch++
+                    }
+                }
+            }
+            CoSeekBar(((shown - min) / (max-min)).coerceIn(0f, 1f), {
+                val next = (min + (it * steps).roundToInt() * step).coerceIn(min, max)
+                if (dragging && preview != null) {
+                    staged = next
+                    preview(next)
+                } else update(next)
+            }, Modifier.fillMaxWidth().then(touch).semantics { contentDescription = label }, steps = steps)
+        }
     }
 }
 
 @Composable
-internal fun SheetPanel(desk: Desk, panel: Panel, feedback: PenFeedback) {
+internal fun SheetPanel(desk: Desk, panel: Panel) {
     val close = { if (desk.panel == panel) desk.panel = null }
     when (panel) {
-        Panel.Create, Panel.Paper, Panel.Insert -> PaperPanel(desk, panel, close)
+        Panel.Create, Panel.Insert -> PaperPanel(desk, panel, close)
         Panel.Files -> Bottom(panel.title, close) {
             Chips {
                 Command("导入文件", Symbol.Import) { desk.pick = Pick.Import }
@@ -105,21 +133,7 @@ internal fun SheetPanel(desk: Desk, panel: Panel, feedback: PenFeedback) {
                 }
             }
         }
-        else -> desk.editor?.let { ed ->
-            when (panel) {
-                Panel.Tools -> ToolsPanel(desk, ed, close)
-                Panel.Passage -> PassagePanel(ed) { ed.clearPassage(); close() }
-                Panel.Style -> StylePanel(ed, feedback, close)
-                Panel.Selection -> SelectionPanel(desk, ed, close)
-                Panel.Link -> LinkPanel(ed, close)
-                Panel.Crop -> CropPanel(ed, close)
-                Panel.More -> MorePanel(desk, ed, close)
-                Panel.Layout -> LayoutPanel(ed, close)
-                Panel.Export -> ExportPanel(desk, ed, close)
-                Panel.Audio -> AudioPanel(desk, ed, close)
-                else -> error("无效的编辑面板")
-            }
-        }
+        else -> error("无效的资料库面板")
     }
 }
 
@@ -157,10 +171,10 @@ private fun NotebookPanel(desk: Desk, item: Listing, close: () -> Unit) {
 }
 
 @Composable
-private fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit) {
+internal fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit, cancel: (() -> Unit)? = null) {
     val ed = desk.editor
     val creating = panel == Panel.Create
-    val paper = if (creating) null else ed?.page
+    val paper = remember(ed, panel) { if (creating) null else ed?.page }
     var name by remember { mutableStateOf("") }
     var rule by remember { mutableStateOf(Ruling.read(paper?.paper ?: Paper.Ruled.template())) }
     var sizeIndex by remember { mutableIntStateOf(0) }
@@ -174,15 +188,20 @@ private fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit) {
     }
     val w = if (landscape) dimensions.y else dimensions.x
     val h = if (landscape) dimensions.x else dimensions.y
-    val preview = remember(rule, w, h) { Sheet.blank(rule.key, w, h) }
-    Bottom(panel.title, close, textAction(when (panel) { Panel.Create -> "创建"; Panel.Insert -> "插入"; else -> "完成" }) {
+    var dark by remember { mutableStateOf(paper?.dark == true) }
+    var spacing by remember(rule.paper) { mutableStateOf(false) }
+    BackHandler(spacing) { spacing = false }
+    val preview = remember(rule, w, h, dark) { Sheet.blank(rule.key, w, h, dark) }
+    val apply = textAction(when (panel) { Panel.Create -> "创建"; Panel.Insert -> "插入"; else -> "应用" }) {
         close()
+        if (!creating && (ed !== desk.editor || ed?.page?.id != paper?.id)) return@textAction
         when (panel) {
-            Panel.Create -> desk.create(name.trim().ifBlank { suggested }, rule.key, w, h)
+            Panel.Create -> desk.create(name.trim().ifBlank { suggested }, rule.key, w, h, dark)
             Panel.Insert -> checkNotNull(ed).insert(listOf(preview), if (before) ed.index else ed.index + 1)
-            else -> checkNotNull(ed).paper(rule)
+            else -> checkNotNull(ed).paper(rule, dark)
         }
-    }) {
+    }
+    val body: @Composable ColumnScope.() -> Unit = {
         if (creating) CoTextField(name, { name = it }, Modifier.fillMaxWidth(), label = "笔记名称")
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Canvas(Modifier.size(86.dp, 108.dp)) {
@@ -206,9 +225,24 @@ private fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit) {
                 }
             }
         }
+        Muted("${millimeters(w)} × ${millimeters(h)}")
+        CoSegmentedButton(listOf("浅色纸", "深色纸"), if (dark) 1 else 0, { dark = it == 1 },
+            Modifier.fillMaxWidth(), tiny = true)
         if (rule.paper != Paper.Blank) {
-            RangeControl("间距", rule.gap.toFloat(), 8f, 60f, 1f, " 磅") { rule = rule.copy(gap = it.roundToInt()) }
-            RangeControl("线宽", rule.weight / 4f, .25f, 1f, .25f, " 磅") { rule = rule.copy(weight = (it * 4).roundToInt()) }
+            val label = if (rule.paper == Paper.Ruled) "行距" else "格距"
+            CoChip("$label · ${millimeters(rule.gap.toFloat())}", spacing, { spacing = !spacing })
+            if (spacing) RangeControl(label, rule.gap.toFloat(), 8f, 60f, 1f,
+                readout = millimeters(rule.gap.toFloat())) { rule = rule.copy(gap = it.roundToInt()) }
+            CoText("线宽")
+            Chips {
+                for (i in 1..4) CoChip(millimeters(i / 4f), i == rule.weight, { rule = rule.copy(weight = i) },
+                    large = false, leading = {
+                        val ink = CoTokens.Color.label1.current
+                        Canvas(Modifier.size(CoTokens.FloatingToolbar.iconSize)) {
+                            drawLine(ink, center.copy(x = 0f), center.copy(x = size.width), i.toFloat())
+                        }
+                    })
+            }
         }
         if (panel != Panel.Paper) RowOption("交换宽高", landscape) { landscape = it }
         if (panel == Panel.Insert) {
@@ -216,14 +250,17 @@ private fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit) {
                 { before = it == 0 }, Modifier.fillMaxWidth())
         }
     }
+    if (cancel != null) MenuContent(panel.title, cancel, apply, body)
+    else Bottom(panel.title, close, apply, body)
 }
 
 @Composable
-private fun MorePanel(desk: Desk, ed: Editor, close: () -> Unit) {
+internal fun MorePanel(desk: Desk, ed: Editor, close: () -> Unit, section: Int, select: (Int) -> Unit) {
     val width = LocalWindowInfo.current.containerSize.width
     val wide = with(LocalDensity.current) { width.toDp() >= 640.dp }
-    Bottom("更多", close) {
-        Chips {
+    MenuContent {
+        CoSegmentedButton(listOf("页面", "阅读", "笔记"), section, select, Modifier.fillMaxWidth(), tiny = true)
+        if (section == 1) Chips {
             Command(if (ed.tool == Tool.Hand) "恢复书写" else "阅读模式", if (ed.tool == Tool.Hand) Symbol.Pen else Symbol.Hand) {
                 ed.use(if (ed.tool == Tool.Hand) ed.previousPen else Tool.Hand)
                 ed.toolbarVisible = true
@@ -241,7 +278,7 @@ private fun MorePanel(desk: Desk, ed: Editor, close: () -> Unit) {
                 if (desk.reference == null) desk.selectBook(Panel.Split) else { desk.reference = null; close() }
             }
         }
-        Chips {
+        if (section == 0) Chips {
             Command("页面管理", Symbol.Pages) { desk.panel = Panel.Pages }
             Command("插入页面", Symbol.Add) { desk.panel = Panel.Insert }
             Command("插入 PDF", Symbol.Import, enabled = !desk.audio.recording) { desk.pick = Pick.Pdf }
@@ -251,18 +288,18 @@ private fun MorePanel(desk: Desk, ed: Editor, close: () -> Unit) {
             Command("裁剪页面", Symbol.Crop) { desk.panel = Panel.Crop }
             Command("整页显示", Symbol.Zoom) { ed.center(); close() }
         }
-        Chips {
+        if (section == 2) Chips {
             Command("笔记信息", Symbol.Options) { desk.panel = Panel.Details }
             Command("历史版本", Symbol.Restore, enabled = !desk.audio.recording) { desk.showVersions() }
             Command("设置", Symbol.Tools) { desk.panel = Panel.Settings }
         }
-        CoButton("导出", { desk.panel = Panel.Export }, Modifier.fillMaxWidth(), enabled = !desk.audio.recording)
+        if (section == 2) CoButton("导出", { desk.panel = Panel.Export }, Modifier.fillMaxWidth(), enabled = !desk.audio.recording)
     }
 }
 
 @Composable
-private fun LayoutPanel(ed: Editor, close: () -> Unit) {
-    Bottom("阅读布局", close) {
+internal fun LayoutPanel(ed: Editor, close: () -> Unit) {
+    MenuContent("阅读布局", close) {
         CoText("翻页方式")
         CoSegmentedButton(ScrollMode.entries.map { it.title }, ed.layout.mode.ordinal, {
             ed.arrange(ScrollMode.entries[it], ed.layout.spread)
@@ -271,31 +308,36 @@ private fun LayoutPanel(ed: Editor, close: () -> Unit) {
         CoSegmentedButton(Spread.entries.map { it.title }, ed.layout.spread.ordinal, {
             ed.arrange(ed.layout.mode, Spread.entries[it])
         }, Modifier.fillMaxWidth())
+        for (option in listOf(Option.Free, Option.Swipe, Option.Continue, Option.DoubleFinger))
+            RowOption(option.title, option in ed.writing.options) { ed.writing.option(option, it) }
     }
 }
 
 @Composable
-private fun CropPanel(ed: Editor, close: () -> Unit) {
-    val page = ed.page
+internal fun CropPanel(ed: Editor, close: () -> Unit, cancel: () -> Unit) {
+    val page = remember(ed) { ed.page }
     var left by remember { mutableFloatStateOf(0f) }
     var right by remember { mutableFloatStateOf(0f) }
     var top by remember { mutableFloatStateOf(0f) }
     var bottom by remember { mutableFloatStateOf(0f) }
     val visible = BoxPt(left / 100 * page.width, top / 100 * page.height,
         (100-left-right) / 100 * page.width, (100-top-bottom) / 100 * page.height)
-    Bottom("裁剪页面", close, textAction("完成") { ed.crop(visible); close() }) {
+    MenuContent("裁剪页面", cancel, textAction("完成") {
+        if (ed.page.id == page.id) ed.crop(visible)
+        close()
+    }) {
         Muted("裁剪后仍可恢复页面边缘")
         RangeControl("左侧", left, 0f, 45f, 1f, "%") { left = it }
         RangeControl("右侧", right, 0f, 45f, 1f, "%") { right = it }
         RangeControl("顶部", top, 0f, 45f, 1f, "%") { top = it }
         RangeControl("底部", bottom, 0f, 45f, 1f, "%") { bottom = it }
-        CoButton("恢复页面边缘", { ed.restoreCrop(); close() },
+        CoButton("恢复页面边缘", { if (ed.page.id == page.id) ed.restoreCrop(); close() },
             Modifier.fillMaxWidth(), CoButtonType.Secondary, enabled = page.crop != page.retained)
     }
 }
 
 @Composable
-private fun ExportPanel(desk: Desk, ed: Editor, close: () -> Unit) {
+internal fun ExportPanel(desk: Desk, ed: Editor, close: () -> Unit) {
     val formats = listOf(Format.ExchangeFile, Format.Pdf, Format.Png)
     var output by remember { mutableStateOf(Format.ExchangeFile) }
     var range by remember { mutableIntStateOf(0) }
@@ -304,7 +346,7 @@ private fun ExportPanel(desk: Desk, ed: Editor, close: () -> Unit) {
     val start = first.toIntOrNull() ?: 0
     val end = last.toIntOrNull() ?: 0
     val valid = output == Format.ExchangeFile || range != 2 || start in 1..end && end <= ed.book.pages.size
-    Bottom("导出", close, textAction("导出", valid) {
+    MenuContent("导出", close, textAction("导出", valid) {
         val pages = when (range) {
             1 -> listOf(ed.index)
             2 -> (start-1 until end).toList()
@@ -326,9 +368,9 @@ private fun ExportPanel(desk: Desk, ed: Editor, close: () -> Unit) {
 }
 
 @Composable
-private fun AudioPanel(desk: Desk, ed: Editor, close: () -> Unit) {
+internal fun AudioPanel(desk: Desk, ed: Editor, close: () -> Unit) {
     val audio = desk.audio
-    Bottom("录音", close) {
+    MenuContent("录音", close) {
         if (audio.recording) {
             CoButton("停止录音  ${clockLabel(audio.elapsed)}", { desk.finishRecording() }, Modifier.fillMaxWidth(),
                 enabled = audio.elapsed >= 500)

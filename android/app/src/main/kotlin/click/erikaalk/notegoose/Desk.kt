@@ -21,10 +21,10 @@ internal enum class Panel(val title: String) {
     Create("新建笔记"), Files("文件"), Libraries("资料库"), Notebook("笔记选项"), Move("移动到"),
     NewFolder("新建文件夹"), Folder("文件夹选项"), Tools("书写工具"), Style("笔刷设置"), Pages("页面"),
     Paper("纸张"), Insert("插入页面"), Crop("裁剪页面"), More("更多"), Export("导出"),
-    Layers("图层"), Audio("录音"), Selection("所选内容"), Link("添加链接"), Outline("导航"),
+    Layers("图层"), Audio("录音"), BrushDetails("高级设置"), Link("添加链接"), Outline("导航"),
     Versions("历史版本"), Settings("设置"), Find("查找"), Split("并排阅读"), Details("笔记信息"),
     About("关于墨鹅笔记"), Notices("开源许可"), Layout("阅读布局"), Passage("PDF 文字"), Elements("收藏的元素"),
-    Transfer("移动到其他笔记")
+    Transfer("移动到其他笔记"), Dock("工具栏位置"), Pens("整理笔盒"), Width("输入毫米数"), Books("打开笔记")
 }
 internal enum class Pick(val mime: String) { Import("*/*"), Image("image/*"), Pdf("application/pdf"), Audio("audio/*"), Restore("*/*") }
 internal data class Send(val format: Format, val indices: List<Int> = emptyList(), val clip: Fields? = null)
@@ -82,6 +82,15 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
     var versions by mutableStateOf(emptyList<Version>())
         private set
     var panel by mutableStateOf<Panel?>(null)
+    var sidebar by mutableStateOf<Panel?>(null)
+    var tabs by mutableStateOf(emptyList<String>())
+        private set
+    private fun saveTabs(ids: List<String>) {
+        tabs = ids
+        prefs.edit().putString("tabs.${dir.name}", android.util.Base64.encodeToString(
+            fields("ids" to ids).binary(), android.util.Base64.NO_WRAP)).apply()
+    }
+    fun closeTab(id: String) = saveTabs(tabs - id)
     var prompt by mutableStateOf<Prompt?>(null)
     var confirm by mutableStateOf<Confirm?>(null)
     var message by mutableStateOf<String?>(null)
@@ -287,6 +296,12 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
     fun refresh() = work("正在读取资料库") { load() }
     private suspend fun bind(book: Book, position: Fields?) {
         audio.stop()
+        sidebar = null
+        val open = prefs.getString("tabs.${dir.name}", null)?.let {
+            android.util.Base64.decode(it, android.util.Base64.NO_WRAP).fields().strings("ids")
+        }.orEmpty()
+        val valid = books.filter { it.removed == 0L }.mapTo(mutableSetOf()) { it.id } + book.id
+        saveTabs((open.filter { it in valid } + book.id).distinct())
         reference = null
         movingPages = emptySet()
         recordings = db { drafts(book.id) }
@@ -330,19 +345,30 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
         load()
         message = "已移到《${target.title}》"
     }
-    fun create(title: String, paper: String, width: Float = 595f, height: Float = 842f) {
+    fun create(title: String, paper: String, width: Float = 595f, height: Float = 842f, dark: Boolean = false) {
         val folder = targetFolder
         editor?.savePosition()
         work("正在创建笔记") {
             val created = db {
-                importBook(Book.create(title, listOf(Sheet.blank(paper, width, height))), folder).also { visit(it.id) }
+                importBook(Book.create(title, listOf(Sheet.blank(paper, width, height, dark))), folder).also { visit(it.id) }
             }
             bind(created, null)
             load()
         }
     }
     fun open(id: String) {
+        val active = editor
+        if (active != null) {
+            if (audio.recording || active.interacting || active.text != null || active.book.id == id) return
+            active.savePosition()
+        }
         work("正在打开笔记") {
+            load()
+            if (books.none { it.id == id && it.removed == 0L }) {
+                closeTab(id)
+                message = "这本笔记已移出资料库"
+                return@work
+            }
             val (book, anchor) = db { read(id).also { visit(id) } to position(id) }
             bind(book, anchor)
         }
@@ -395,6 +421,7 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
         write { db.exec("DELETE FROM element_favorites WHERE id=?", element.id) }
     }
     fun leave() {
+        sidebar = null
         editor?.savePosition()
         if (audio.recording) {
             finishRecording(close = true)
