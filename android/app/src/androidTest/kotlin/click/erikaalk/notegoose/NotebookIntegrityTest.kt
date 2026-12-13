@@ -2,6 +2,10 @@ package click.erikaalk.notegoose
 
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arthenica.ffmpegkit.FFmpegKit
@@ -17,6 +21,8 @@ import org.junit.Test
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class NotebookIntegrityTest {
     private val instrument = InstrumentationRegistry.getInstrumentation()
@@ -463,24 +469,82 @@ class NotebookIntegrityTest {
         assertFalse(gate.accepts(down, .01, .3f))
         assertFalse(gate.accepts(Pt(1074f, 501f), .12, .95f))
         assertFalse(gate.accepts(down, .35, .98f))
-        assertFalse(gate.accepts(down, .4, .3f))
-        assertTrue(gate.accepts(down, .55, .95f))
+        assertTrue(gate.accepts(down, .5, .7f))
         val hard = press()
         assertFalse(hard.accepts(down, 0.0, 1f))
         assertFalse(hard.accepts(down, .3, .82f))
-        assertFalse(hard.accepts(down, .5, .96f))
+        assertFalse(hard.accepts(down, .5, .25f))
+        assertTrue(hard.accepts(down, .75, .7f))
         val moving = press()
         assertFalse(moving.accepts(Pt(1132f, 500f), .12, .3f))
         assertFalse(moving.accepts(down, .4, .3f))
         assertFalse(moving.accepts(down, .5, .95f))
-        val light = press()
-        assertFalse(light.accepts(down, 0.0, .3f))
-        assertFalse(light.accepts(down, .4, .72f))
-        assertTrue(light.accepts(down, .45, .95f))
-        val sensitive = press(60f)
-        assertFalse(sensitive.accepts(down, 0.0, .3f))
-        assertTrue(sensitive.accepts(down, .7, .72f))
-        assertFalse(press(100f).accepts(down, .4, null))
+        val firstSuccess = listOf(85, 75, 66, 55, 46, 36, 25, 16, 6, 1, 1)
+        for ((i, percent) in firstSuccess.withIndex()) {
+            val sample = press(i * 10f)
+            assertFalse(sample.accepts(down, .5, (percent - 1) / 100f))
+            assertTrue(sample.accepts(down, .51, percent / 100f))
+        }
+        assertFalse(press(100f).accepts(down, .7, null))
+    }
+
+    @Test fun stationaryEraserCursor(): Unit = cache.stage { temp ->
+        val devices = InputDevice.getDeviceIds().asSequence().mapNotNull(InputDevice::getDevice).filter {
+            it.supportsSource(InputDevice.SOURCE_STYLUS) && it.getMotionRange(MotionEvent.AXIS_PRESSURE) != null
+        }.toList()
+        org.junit.Assume.assumeTrue("需要支持压力轴的手写笔设备", devices.isNotEmpty())
+        val device = devices.first()
+        Library(temp.resolve("压感")).use { lib ->
+            val book = lib.importBook(Book.create("停笔", listOf(Sheet.blank("blank.v1"))))
+            val settings = "pressure-" + book.id
+            val ed = lib.edit(book, settings)
+            val context = instrument.targetContext
+            val scope = MainScope()
+            ed.go(0, Anchor(ed.page.id, ed.page.bounds.center, 1f / context.resources.displayMetrics.density))
+            val frame = Bitmap.createBitmap(595, 842, Bitmap.Config.ARGB_8888)
+            val blue = android.graphics.Color.BLUE
+            val pen = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_STYLUS }
+            val deadline = CountDownLatch(1)
+            lateinit var view: InkView
+            var down = 0L
+            fun send(action: Int, force: Float) {
+                val coords = MotionEvent.PointerCoords().apply { x = 300f; y = 400f; pressure = force }
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1,
+                    arrayOf(pen), arrayOf(coords), 0, 0, 1f, 1f, device.id, 0, InputDevice.SOURCE_STYLUS, 0)
+                view.onTouchEvent(event)
+                event.recycle()
+            }
+            fun cursor(): Boolean {
+                view.draw(android.graphics.Canvas(frame))
+                fun blueAt(x: Int) = android.graphics.Color.red(frame.getPixel(x, 400)) < 130 &&
+                    android.graphics.Color.blue(frame.getPixel(x, 400)) > 220
+                return (2..9).any { blueAt(300 - it) } && (2..9).any { blueAt(300 + it) }
+            }
+            instrument.runOnMainSync {
+                view = InkView(context, ed, PenFeedback(context, scope))
+                view.show(ed.page, emptyMap(), ed.layout, ed.style, ed.positionKey,
+                    ed.selection, false, false, null, 0f, 0f, blue, 0, { error("意外打开链接") }, { false })
+                view.layout(0, 0, frame.width, frame.height)
+                down = SystemClock.uptimeMillis()
+                send(MotionEvent.ACTION_DOWN, .15f)
+                val handler = Handler(Looper.getMainLooper())
+                handler.postAtTime({ send(MotionEvent.ACTION_MOVE, .7f) }, down + 100)
+                handler.postAtTime({ deadline.countDown() }, down + 550)
+                assertFalse(cursor())
+            }
+            assertTrue(deadline.await(3, TimeUnit.SECONDS))
+            instrument.runOnMainSync {
+                assertTrue("静止重按时应显示蓝圈", cursor())
+                send(MotionEvent.ACTION_UP, 0f)
+                assertFalse(cursor())
+                assertTrue(ed.page.layers.isEmpty())
+                assertFalse(ed.canUndo)
+                view.cancelGesture()
+            }
+            frame.recycle()
+            scope.cancel()
+            context.deleteSharedPreferences(settings)
+        }
     }
 
     @Test fun pullToAppend() {
