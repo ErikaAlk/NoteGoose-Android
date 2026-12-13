@@ -2,6 +2,8 @@
 
 # NoteGoose
 
+**[墨鹅笔记 · 安卓版使用与构建指南](android/README.md)** 适用于 Android 15 及以上的平板和手机，支持原版笔记与资料库备份、一加手写笔 2 Pro 和 ColorOS UIKit。下方安装说明与截图适用于原版 iPad 应用。
+
 Handwritten notes and document markup for iPad.
 
 [Download NoteGoose](https://github.com/jiaqi-cai/NoteGoose/releases/tag/v0.1) · [Installation guide](INSTALL.md) · [Your first notebook](#your-first-notebook) · [Sharing and backups](#sharing-and-backups) · [File format](FORMAT.md) · [Build from source](BUILD.md) · [Run tests](TESTING.md)

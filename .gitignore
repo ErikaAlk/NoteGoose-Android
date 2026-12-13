@@ -1,0 +1,10 @@
+/.project/
+/Tools/__pycache__/
+/android/.gradle/
+/android/**/.cxx/
+/android/**/.externalNativeBuild/
+/android/.kotlin/
+/android/.idea/
+/android/local.properties
+/android/**/build/
+/android/**/*.iml
