@@ -29,7 +29,7 @@ import kotlin.math.roundToInt
 
 internal val editorForms = setOf(Panel.Paper, Panel.Link, Panel.Crop, Panel.BrushDetails, Panel.Insert, Panel.Export, Panel.Width)
 internal val editorMenus = editorForms + setOf(Panel.Tools, Panel.Style, Panel.More, Panel.Layout, Panel.Audio, Panel.Passage,
-    Panel.Pens, Panel.Dock, Panel.Books)
+    Panel.Pens, Panel.Dock, Panel.Books, Panel.Shapes)
 
 private val menu = CoTokens.PopupMenu
 private val bar = CoTokens.FloatingToolbar
@@ -45,7 +45,7 @@ internal fun Modifier.blockDuringForm(desk: Desk, ed: Editor): Modifier {
 
 @Composable
 internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Float, bottom: Float,
-                         left: Float, anchors: MenuAnchors) {
+                         left: Float, anchors: MenuAnchors, compactHeight: Boolean) {
     val panel = desk.panel
     val frame = ed.selectionFrame
     val selected = ed.selection.isNotEmpty()
@@ -63,8 +63,8 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
     if (panel == Panel.More) SideEffect { fromMore = true }
     val back = {
         when (panel) {
-            Panel.Paper, Panel.Layout, Panel.Crop, Panel.Export -> desk.panel = Panel.More
-            Panel.Insert, Panel.Audio -> if (fromMore) desk.panel = Panel.More else close()
+            Panel.Paper, Panel.Layout, Panel.Crop -> desk.panel = Panel.More
+            Panel.Insert, Panel.Audio, Panel.Export -> if (fromMore) desk.panel = Panel.More else close()
             Panel.BrushDetails, Panel.Width -> desk.panel = Panel.Style
             null -> if (section != SelectionPage.Main) parent() else ed.selection = emptySet()
             else -> close()
@@ -89,8 +89,11 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
     }
     val density = LocalDensity.current
     val keyboard = WindowInsets.ime.getBottom(density)
+    val safeTop = WindowInsets.statusBars.getTop(density)
+    val safeBottom = max(keyboard, WindowInsets.navigationBars.getBottom(density))
     val fromTop = when (panel) {
-        Panel.More, Panel.Layout, Panel.Paper, Panel.Crop, Panel.Insert, Panel.Export, Panel.Audio, Panel.Books -> true
+        Panel.More, Panel.Layout, Panel.Paper, Panel.Crop, Panel.Export, Panel.Audio -> true
+        Panel.Insert -> fromMore || anchors.active != "insert"
         else -> false
     }
     val anchor = anchors.rect
@@ -111,18 +114,20 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
         val gap = menu.anchorGap.roundToPx()
         val width = constraints.maxWidth
         val height = constraints.maxHeight
-        val start = top.roundToInt() + gap
-        val end = height - max(bottom.roundToInt(), keyboard) - gap
+        val contentBottom = height - max(bottom.roundToInt(), keyboard)
+        val overlay = contentBottom - top < CoTokens.Adaptive.sidePaneWidth.toPx()
+        val start = (if (overlay) safeTop else top.roundToInt()) + gap
+        val end = (if (overlay) height - safeBottom else contentBottom) - gap
         val room = (end - start).coerceAtLeast(0)
         val item = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0,
             maxWidth = (width - 2 * margin).coerceAtLeast(0),
-            maxHeight = minOf(room, CoTokens.Dialog.maxWidth.roundToPx(), (height * .55f).roundToInt())))
+            maxHeight = minOf(room, CoTokens.Dialog.maxWidth.roundToPx(), if (overlay) room else (height * .55f).roundToInt())))
         layout(width, height) {
             val xMax = max(margin, width - margin - item.width)
             val yMax = max(start, end - item.height)
             var x = if (fromTop) xMax else ((center ?: width / 2f) - item.width / 2f).roundToInt()
-            var y = if (fromTop) start else yMax
-            if (!fromTop && target == null && anchor != null) {
+            var y = if (fromTop || panel == Panel.Books) start else yMax
+            if (panel != Panel.Books && !fromTop && target == null && anchor != null) {
                 val right = (anchor.right - left).roundToInt() + gap
                 val before = (anchor.left - left).roundToInt() - gap - item.width
                 val down = anchor.bottom.roundToInt() + gap
@@ -170,7 +175,8 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
                     null -> SelectionMenu(desk, ed, section, parent) { section = it }
                     Panel.Style -> QuickStyle(desk, ed)
                     Panel.Width -> NumericWidth(ed, back)
-                    Panel.Books -> MenuContent("打开笔记", close) {
+                    Panel.Books -> MenuContent(ed.book.title, close) {
+                        if (compactHeight && desk.tabs.size > 1) BookTabs(desk, ed, anchors, Modifier, add = false)
                         for (book in desk.books.filter { it.removed == 0L && it.id != ed.book.id })
                             CoListItem(book.title, CoCardPosition.Full, onClick = { desk.open(book.id) })
                         if (desk.books.none { it.removed == 0L && it.id != ed.book.id }) Muted("资料库中没有其他笔记")
@@ -186,6 +192,16 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
                         Command("书写工具", Symbol.Pen) { desk.panel = Panel.Tools }
                     }
                     Panel.Pens -> PenOrganizer(desk, ed, close)
+                    Panel.Shapes -> MenuContent {
+                        Chips {
+                            for (shape in Tool.entries.filter { it.shape != null }) {
+                                Command(shape.title, shape.icon, ed.tool == shape) {
+                                    if (ed.tool == shape) desk.panel = Panel.Style
+                                    else { ed.use(shape); close() }
+                                }
+                            }
+                        }
+                    }
                     Panel.BrushDetails -> StylePanel(ed, feedback, back)
                     Panel.Tools -> ToolsPanel(desk, ed, close)
                     Panel.More -> MorePanel(desk, ed, close, pageOptions) { pageOptions = it }
@@ -206,12 +222,16 @@ internal fun EditorMenus(desk: Desk, ed: Editor, feedback: PenFeedback, top: Flo
 @Composable
 internal fun MenuContent(title: String? = null, close: (() -> Unit)? = null, accept: CoBarAction? = null,
                          body: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.width(CoTokens.Dialog.maxWidth)) {
-        if (title != null) CoPanelTitleBar(title, textAction(if (accept == null) "关闭" else "取消",
-            click = checkNotNull(close)), accept)
-        Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
-            .coClearFocusOnTap().padding(horizontal = bar.marginH, vertical = bar.marginH),
-            verticalArrangement = Arrangement.spacedBy(menu.listPaddingV), content = body)
+    BoxWithConstraints(Modifier.width(CoTokens.Dialog.maxWidth)) {
+        val editing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val tight = editing && maxHeight < CoTokens.TopBar.height + bar.minHeight
+        Column {
+            if (title != null && !tight) CoPanelTitleBar(title, textAction(if (accept == null) "关闭" else "取消",
+                click = checkNotNull(close)), accept)
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
+                .coClearFocusOnTap().padding(horizontal = bar.marginH, vertical = if (tight) 0.dp else bar.marginH),
+                verticalArrangement = Arrangement.spacedBy(menu.listPaddingV), content = body)
+        }
     }
 }
 

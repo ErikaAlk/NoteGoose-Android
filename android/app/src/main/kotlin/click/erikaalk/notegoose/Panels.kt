@@ -286,6 +286,7 @@ internal fun MorePanel(desk: Desk, ed: Editor, close: () -> Unit, section: Int, 
             if (ed.page.pdfIndex == null) Command("纸张", Symbol.Paper) { desk.panel = Panel.Paper }
             Command("旋转页面", Symbol.Rotate) { ed.rotatePage(90); close() }
             Command("裁剪页面", Symbol.Crop) { desk.panel = Panel.Crop }
+            if (ed.layout.mode == ScrollMode.Vertical) Command("适合页宽", Symbol.Zoom) { ed.go(ed.index); close() }
             Command("整页显示", Symbol.Zoom) { ed.center(); close() }
         }
         if (section == 2) Chips {

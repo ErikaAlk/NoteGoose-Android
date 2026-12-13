@@ -24,7 +24,8 @@ internal enum class Panel(val title: String) {
     Layers("图层"), Audio("录音"), BrushDetails("高级设置"), Link("添加链接"), Outline("导航"),
     Versions("历史版本"), Settings("设置"), Find("查找"), Split("并排阅读"), Details("笔记信息"),
     About("关于墨鹅笔记"), Notices("开源许可"), Layout("阅读布局"), Passage("PDF 文字"), Elements("收藏的元素"),
-    Transfer("移动到其他笔记"), Dock("工具栏位置"), Pens("整理笔盒"), Width("输入毫米数"), Books("打开笔记")
+    Transfer("移动到其他笔记"), Dock("工具栏位置"), Pens("整理笔盒"), Width("输入毫米数"), Books("打开笔记"),
+    Shapes("图形和尺规")
 }
 internal enum class Pick(val mime: String) { Import("*/*"), Image("image/*"), Pdf("application/pdf"), Audio("audio/*"), Restore("*/*") }
 internal data class Send(val format: Format, val indices: List<Int> = emptyList(), val clip: Fields? = null)

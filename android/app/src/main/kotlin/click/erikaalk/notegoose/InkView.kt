@@ -214,13 +214,20 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         layoutPage(ed.anchor ?: ed.target)
     }
 
-    private fun layoutPage(at: Anchor?) {
+    private fun layoutPage(at: Anchor?, fitWidth: Boolean = at == null && layout.mode == ScrollMode.Vertical) {
         if (width == 0 || height == 0) return
         fling.forceFinished(true)
         val group = layout.spreadBounds(ed.index)
-        val margin = if (style.tool == Tool.Hand) 24f else 128f
+        val margin = 24f
         fit = min(max(1f, width - dp * min(margin, width / dp * .35f)) / group.width,
             max(1f, height - top - bottom - min(dp * margin, (height - top - bottom) * .35f)) / group.height)
+        // 纵向连续阅读从页首开始。已保存的位置与整页显示使用各自的锚点。
+        if (fitWidth) {
+            zoom = min(width / group.width, fit * 12f)
+            origin = Pt((width - group.width * zoom) / 2 - group.x * zoom, top - group.y * zoom)
+            position(false)
+            return
+        }
         zoom = if (at == null || at.zoom <= 0f) fit else (at.zoom * dp).coerceIn(fit * .6f, fit * 12f)
         val focus = at?.point ?: group.center
         val alignment = at?.align ?: Pt(.5f, .5f)
@@ -320,7 +327,7 @@ private class InkView(context: Context, private val ed: Editor, private val feed
         }
         override fun onDoubleTap(e: MotionEvent): Boolean {
             if (Option.DoubleFinger !in ed.writing.options || dismissing || multi) return false
-            if (zoom > fit * 1.2f) layoutPage(null) else zoomAt(Pt(e.x, e.y), 2f)
+            if (zoom > fit * 1.2f) layoutPage(null, fitWidth = false) else zoomAt(Pt(e.x, e.y), 2f)
             return true
         }
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
