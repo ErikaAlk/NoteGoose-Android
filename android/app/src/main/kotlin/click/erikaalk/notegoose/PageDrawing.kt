@@ -158,7 +158,7 @@ internal class PageDrawing {
     private fun paper(canvas: Canvas, page: Sheet) {
         val rule = Ruling.read(page.paper)
         if (rule.paper == Paper.Blank) return
-        val pen = linePaint(rule.weight / 4f, Color.rgb(194, 194, 194))
+        val pen = linePaint(rule.weight / 4f, if (page.dark) Color.rgb(79, 84, 92) else Color.rgb(194, 194, 194))
         val physical = page.original
         val toPaper = page.map.mapping.into(physical)
         val bounds = boxOf(toPaper(Pt.Zero), toPaper(Pt(page.width, page.height)))
@@ -211,7 +211,7 @@ internal class PageDrawing {
         canvas.save()
         canvas.clipRect(0f, 0f, page.width, page.height)
         if (!overlay) {
-            canvas.drawColor(Color.WHITE)
+            canvas.drawColor(if (page.dark) Color.rgb(38, 41, 47) else Color.WHITE)
             assets.background?.let { canvas.drawBitmap(it, null, page.bounds.rect, bitmapPaint) }
         }
         if (page.pdfIndex == null) paper(canvas, page)

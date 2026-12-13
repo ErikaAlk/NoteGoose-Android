@@ -44,20 +44,23 @@ internal class Editor(
         it.copy(point = page.original.into(page.map.mapping)(it.point))
     }, referentialEqualityPolicy())
     var anchor: Anchor? = target
+    private val pageViews = mutableMapOf<String, Anchor>()
     var zoomPercent by mutableIntStateOf(100)
     var positionKey by mutableIntStateOf(0)
         private set
     var selection by mutableStateOf(emptySet<String>())
+    var selectionFrame by mutableStateOf<BoxPt?>(null)
     var pageSelection by mutableStateOf<Set<String>?>(null)
     val selected get() = page.layers.filter { it.id in selection }
     private val styles = mutableStateMapOf<Tool, BrushStyle>()
     private fun readStyle(s: String) = BrushStyle.read(Base64.decode(s, Base64.NO_WRAP).fields())
     private fun encode(style: BrushStyle) = Base64.encodeToString(style.stored().binary(), Base64.NO_WRAP)
-    var tool by mutableStateOf(Tool.valueOf(prefs.getString("tool", null) ?: Tool.Pen.name))
+    private val toolKey = "tool.${initial.id}"
+    var tool by mutableStateOf(Tool.valueOf(prefs.getString(toolKey, null) ?: prefs.getString("tool", null) ?: Tool.Pen.name))
         private set
-    var previousPen = Tool.valueOf(prefs.getString("pen", null) ?: Tool.Pen.name)
+    var previousPen = Tool.valueOf(prefs.getString("$toolKey.pen", null) ?: prefs.getString("pen", null) ?: Tool.Pen.name)
         private set
-    var writingPen by mutableStateOf(Tool.valueOf(prefs.getString("writingPen", null)
+    var writingPen by mutableStateOf(Tool.valueOf(prefs.getString("$toolKey.writing", null) ?: prefs.getString("writingPen", null)
         ?: if (previousPen == Tool.Marker) Tool.Pen.name else previousPen.name))
         private set
     var finger by mutableStateOf(prefs.getBoolean("finger", false))
@@ -81,26 +84,52 @@ internal class Editor(
     var canRedo by mutableStateOf(history.redo)
         private set
     var toolbarVisible by mutableStateOf(true)
+    var colorInput by mutableStateOf(false)
+    val writing = Writing(prefs, initial.id)
     val style get() = style(tool)
     init {
         for (tool in Tool.entries) {
             styles[tool] = prefs.getString(tool.name, null)?.let(::readStyle) ?: tool.defaults
+        }
+        writing.current?.let { pen ->
+            val marker = previousPen == Tool.Marker
+            restorePen(pen)
+            if (tool.isPen && tool != Tool.Marker) tool = pen.style.tool
+            if (tool == Tool.Marker || marker && !tool.isPen) previousPen = Tool.Marker
         }
     }
 
     fun style(tool: Tool) = styles.getValue(tool)
     fun configure(style: BrushStyle) {
         styles[style.tool] = style
+        val pen = writing.current
+        if (pen != null && pen.style.tool == style.tool) {
+            writing.update(writing.group.pens.map { if (it.id == pen.id) it.copy(style = style) else it })
+            return
+        }
         prefs.edit().putString(style.tool.name, encode(style)).apply()
     }
+    private fun restorePen(pen: PenSlot) {
+        styles[pen.style.tool] = pen.style
+        previousPen = pen.style.tool
+        if (previousPen != Tool.Marker) writingPen = previousPen
+    }
+    fun pick(pen: PenSlot) {
+        writing.choose(pen)
+        restorePen(pen)
+        use(pen.style.tool)
+    }
+    fun toggleLasso() = use(if (tool == Tool.Lasso) previousPen else Tool.Lasso)
     fun use(tool: Tool) {
         clearPassage()
+        if (tool.isPen && tool != Tool.Marker && writing.current?.style?.tool != tool) writing.choose(null)
+        if (tool.isEraser) writing.eraser(tool)
         if (tool.isPen) previousPen = tool
         if (tool.isPen && tool != Tool.Marker) writingPen = tool
         if (this.tool != tool) selection = emptySet()
         this.tool = tool
-        if (tool != Tool.Excerpt) prefs.edit().putString("tool", tool.name).putString("pen", previousPen.name)
-            .putString("writingPen", writingPen.name).apply()
+        if (tool != Tool.Excerpt) prefs.edit().putString(toolKey, tool.name).putString("$toolKey.pen", previousPen.name)
+            .putString("$toolKey.writing", writingPen.name).apply()
     }
     fun toggleFavorite(item: BrushStyle) {
         favorites = if (item in favorites) favorites - item else favorites + item
@@ -127,6 +156,7 @@ internal class Editor(
     }
     fun followPage(to: Int) {
         if (to == index) return
+        anchor?.let { pageViews[it.pageID] = it }
         clearPassage()
         mark(book.pages[to].id, null)
         index = to
@@ -135,6 +165,7 @@ internal class Editor(
     }
     fun go(to: Int, destination: Anchor? = null, boxes: List<BoxPt> = emptyList()) {
         require(to in book.pages.indices)
+        anchor?.takeIf { it.pageID != book.pages[to].id }?.let { pageViews[it.pageID] = it }
         clearPassage()
         if (to != index) mark(book.pages[to].id, null)
         index = to
@@ -158,8 +189,11 @@ internal class Editor(
             a.id != b.id || a.width != b.width || a.height != b.height
         }) layout = ReadingLayout(fresh.pages, layout.mode, layout.spread)
         val newPage = fresh.pages[focus]
-        if (oldPage.id != newPage.id || oldPage.map.plist !== newPage.map.plist) {
-            go(focus)
+        if (oldPage.id != newPage.id) {
+            go(focus, pageViews[newPage.id])
+        } else if (oldPage.map.plist != newPage.map.plist) {
+            val transform = oldPage.map.mapping.into(newPage.map.mapping)
+            go(focus, anchor?.let { it.copy(point = newPage.bounds.clamp(transform(it.point))) })
         } else {
             index = focus
             selection = selection.intersect(newPage.layers.map { it.id }.toSet()) - newPage.locked
@@ -182,6 +216,8 @@ internal class Editor(
 
     private fun replace(next: Sheet, action: PageRequest) {
         require(next.id == page.id)
+        if (next.map.plist !== page.map.plist &&
+            next.layers.any { it.kind == Kind.Shape && !it.data.validShapeEndpoints() }) return
         change(book.replace(next), action)
     }
     fun add(layer: Layer, passage: Passage? = null) {
@@ -196,12 +232,22 @@ internal class Editor(
         replace(page.adding(layer), action)
         if (layer.kind == Kind.Ink) mark(page.id, layer.id)
     }
+    fun convert(stroke: Layer, shape: Layer) {
+        require(stroke in page.layers && stroke.kind == Kind.Ink && stroke.id !in page.locked)
+        val linked = shape.update("androidInkSource" to stroke.cueID)
+        val next = page.copy(layers = page.layers.map { if (it === stroke) linked else it }, implicitOrder = false)
+        val selected = stroke.id in selection
+        replace(next, page.command("recognizeShape", "stroke" to stroke.id, target = shape.id))
+        if (selected) selection = setOf(shape.id)
+    }
     fun erase(next: Sheet, trail: List<Sample>, style: BrushStyle) {
         if (next === page) return
         val remaining = next.layers.mapTo(hashSetOf()) { it.id }
         val removed = page.layers.map { it.id }.filterNot { it in remaining }
         val action = if (style.tool == Tool.Partial) page.command("partialErase",
             "trail" to trail.map { it.point.record() }, "wholeIDs" to removed.ifEmpty { null }, "radius" to style.width / 2)
+        else if (page.layers.any { it.kind == Kind.Shape && it.id in removed })
+            page.command("deleteObjects", "refs" to page.layers.filter { it.id in removed }.map { it.ref })
         else page.command("eraseStrokes", "ids" to removed)
         replace(next, action)
     }
@@ -239,6 +285,7 @@ internal class Editor(
         val move = Transform(Pt(x, y) - box.center * scale, scale = scale)
         val bounds = page.visibleBounds
         val copies = objects.map { it.duplicate(ids).transform(move, bounds) }
+        if (copies.any { it.kind == Kind.Shape && !it.data.validShapeEndpoints() }) return
         val pasted = if (page.implicitOrder && copies.all { it.kind == Kind.Ink }) {
             val above = page.layers.indexOfFirst { it.kind > Kind.Ink }
             val at = if (above < 0) page.layers.size else above
@@ -266,7 +313,9 @@ internal class Editor(
             t.scale != 1f -> page.command("scaleObjects", "refs" to refs, "factor" to t.scale)
             else -> page.command("moveObjects", "refs" to refs, "delta" to adjusted.offset.record())
         }
-        updateSelected(action) { it.transform(adjusted, bounds) }
+        val changed = selected.associate { it.id to it.transform(adjusted, bounds) }
+        if (changed.values.any { it.kind == Kind.Shape && !it.data.validShapeEndpoints() }) return
+        updateSelected(action) { changed.getValue(it.id) }
     }
     private fun updateSelected(action: PageRequest, block: (Layer) -> Layer?) {
         if (selection.isEmpty()) return
@@ -302,6 +351,18 @@ internal class Editor(
         change(book.withPages(next), PageRequest("insertPage", inserted.id,
             fields("relativeTo" to page.id, "side" to if (at == index) "before" else "after",
                 "template" to inserted.paper), "insert"), at)
+    }
+    fun continuePage(from: Sheet, trigger: Option) {
+        if (trigger !in writing.options || tool == Tool.Hand || page !== from || page !== book.pages.last()) return
+        val next = Sheet.blank(from.paper, from.width, from.height, from.dark)
+        val view = anchor
+        insert(listOf(next))
+        if (view != null) {
+            val horizontal = layout.mode == ScrollMode.Horizontal && trigger == Option.Swipe
+            val point = if (horizontal) Pt(0f, view.point.y) else Pt(view.point.x, 0f)
+            val align = if (horizontal) Pt(.12f, view.align.y) else Pt(view.align.x, .12f)
+            go(index, Anchor(next.id, point, view.zoom, align))
+        }
     }
     fun insertPdf(source: Book) {
         val pages = source.pages.map { it.copy(meta = it.meta.update("assetHash" to source.pdf(it))) }
@@ -349,9 +410,9 @@ internal class Editor(
         change(book.copy(pages = next), PageRequest("movePage", id, fields("_0" to id, "to" to to), "move"), to)
     }
     fun cover(at: Int) = metadata(book.copy(meta = book.meta.update("coverPageID" to book.pages[at].id)))
-    fun paper(rule: Ruling) {
-        if (page.paper != rule.key) {
-            val (sheet, action) = page.changePaper(rule)
+    fun paper(rule: Ruling, dark: Boolean = page.dark) {
+        if (page.paper != rule.key || page.dark != dark) {
+            val (sheet, action) = page.changePaper(rule, dark)
             replace(sheet, action)
         }
     }

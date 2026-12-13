@@ -101,6 +101,7 @@ internal class Layer private constructor(
     }
 
     val data by fields
+    val cueID get() = data.opt("androidInkSource") ?: id
     val path by lazy { contour ?: buildPath() }
     val bounds by lazy { path.box() }
     val ref get() = fields("kind" to kind.key, "id" to id)
@@ -114,6 +115,7 @@ internal class Layer private constructor(
     fun update(vararg fields: Pair<String, Any?>) = Layer(kind, data.update(*fields))
     fun duplicate(ids: Map<String, String>): Layer {
         var fresh = data.update("id" to ids.getValue(id))
+        data.opt("androidInkSource")?.let { fresh = fresh.update("androidInkSource" to ids[it]) }
         val target = data.optional("link")?.optional("page")?.text("_0")
         if (target in ids) fresh = fresh.update("link" to fields("page" to fields("_0" to ids.getValue(target!!))))
         data.opt("fragmentOf")?.let { parent -> ids[parent]?.let { fresh = fresh.update("fragmentOf" to it) } }
@@ -140,6 +142,7 @@ internal data class Sheet(
     val width = if (rotation % 180 == 0) crop.width else crop.height
     val height = if (rotation % 180 == 0) crop.height else crop.width
     val paper = meta.opt("template") ?: "blank.v1"
+    val dark = meta.flag("androidDarkPaper") && "sourceIndex" !in meta
     val bounds get() = BoxPt(0f, 0f, width, height)
     val pdfIndex = if ("sourceIndex" in meta) meta.int("sourceIndex") else null
 
@@ -164,7 +167,8 @@ internal data class Sheet(
     }
 
     companion object {
-        fun blank(template: String, width: Float = 595f, height: Float = 842f) = Sheet(fields(
+        fun blank(template: String, width: Float = 595f, height: Float = 842f, dark: Boolean = false) = Sheet(fields(
+            "androidDarkPaper" to true.takeIf { dark },
             "id" to uuid(), "template" to template,
             "mapping" to fields("rotation" to 0, "crop" to BoxPt(0f, 0f, width, height).record())
         ))
@@ -261,6 +265,7 @@ internal fun newIds(pages: List<Sheet>) = mutableMapOf<String, String>().apply {
         page.layers.forEach { layer ->
             put(layer.id, uuid())
             layer.data.opt("fragmentOf")?.let { parent -> getOrPut(parent) { uuid() } }
+            layer.data.opt("androidInkSource")?.let { parent -> getOrPut(parent) { uuid() } }
         }
     }
 }

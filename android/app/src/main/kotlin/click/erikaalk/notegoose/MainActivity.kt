@@ -66,9 +66,12 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) desk.active(false)
         super.onStop()
     }
+    private var lastButton = -1L
+    private var buttonEditor: Editor? = null
+    private var beforeButton: Tool? = null
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val editor = desk.editor
-        if (desk.canvasActive && editor != null && desk.panel == null && desk.prompt == null && desk.confirm == null &&
+        if (desk.canvasActive && editor != null && !editor.colorInput && desk.panel == null && desk.prompt == null && desk.confirm == null &&
             desk.progress == null && editor.text == null && !editor.interacting && desk.failure == null) {
             when {
                 event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z -> if (event.isShiftPressed) editor.redo() else editor.undo()
@@ -82,8 +85,19 @@ class MainActivity : ComponentActivity() {
                     desk.paste(editor)
                 keyCode == KeyEvent.KEYCODE_PAGE_DOWN && editor.index < editor.book.pages.lastIndex -> editor.go(editor.index + 1)
                 keyCode == KeyEvent.KEYCODE_PAGE_UP && editor.index > 0 -> editor.go(editor.index - 1)
-                keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY && event.repeatCount == 0 ->
-                    editor.use(if (editor.tool.isEraser) editor.previousPen else Tool.Erase)
+                keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY && event.repeatCount == 0 -> {
+                    if (buttonEditor === editor && event.eventTime - lastButton in 1L..350L &&
+                        Option.DoublePen in editor.writing.options) {
+                        editor.use(if (beforeButton == Tool.Lasso) editor.previousPen else Tool.Lasso)
+                        lastButton = -1L
+                    } else {
+                        lastButton = event.eventTime
+                        buttonEditor = editor
+                        beforeButton = editor.tool
+                        editor.use(if (editor.tool.isEraser) editor.previousPen else editor.writing.eraser)
+                    }
+                }
+                keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY && event.repeatCount == 0 -> editor.toggleLasso()
                 else -> return super.onKeyDown(keyCode, event)
             }
             return true
@@ -155,9 +169,19 @@ private fun NotebookApp(desk: Desk, feedback: PenFeedback) {
             desk.closeSection = null
         }
     }
-    LaunchedEffect(panel) {
+    val wide = with(androidx.compose.ui.platform.LocalDensity.current) {
+        androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() >= 840.dp
+    }
+    LaunchedEffect(panel, wide, route) {
         if (panel in screenPanels) {
-            nav.navigate(checkNotNull(panel).name) { launchSingleTop = true }
+            if (wide && route == "write" && desk.reference == null &&
+                panel in setOf(Panel.Find, Panel.Outline, Panel.Layers, Panel.Pages)) {
+                ed?.pageSelection = null
+                desk.sidebar = panel
+            } else {
+                desk.sidebar = null
+                nav.navigate(checkNotNull(panel).name) { launchSingleTop = true }
+            }
             desk.panel = null
         }
     }
@@ -173,14 +197,29 @@ private fun NotebookApp(desk: Desk, feedback: PenFeedback) {
             composable("write") {
                 val saved = remember { desk.editor }
                 val editor = desk.editor ?: saved
-                if (editor != null) EditorScreen(desk, editor, feedback, url) { nav.popBackStack() }
+                if (editor != null) key(editor) {
+                    val side = desk.sidebar?.takeIf { wide && desk.reference == null }
+                    androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+                        if (side != null) key(side) {
+                            BackHandler { desk.sidebar = null }
+                            Box(Modifier.width(320.dp).fillMaxHeight().blockDuringForm(desk, editor)) {
+                                Section(desk, side, feedback, docked = true) { desk.sidebar = null }
+                            }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            EditorScreen(desk, editor, feedback, url) { nav.popBackStack() }
+                        }
+                    }
+                }
             }
             for (screen in screenPanels) composable(screen.name) {
                 if (desk.canShow(screen)) Section(desk, screen, feedback) { desk.closeSection?.invoke() }
             }
         }
         CoSnackBarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 82.dp))
-        if (panel != null && panel !in screenPanels) key(panel) { SheetPanel(desk, panel, feedback) }
+        if (panel != null && panel !in screenPanels && (panel !in editorMenus || panel == Panel.Insert && route == Panel.Pages.name)) {
+            key(panel) { SheetPanel(desk, panel) }
+        }
         if (ed != null) ed.text?.let { TextPanel(desk, ed, it) }
         Dialogs(desk)
         BackHandler(desk.progress != null) { }

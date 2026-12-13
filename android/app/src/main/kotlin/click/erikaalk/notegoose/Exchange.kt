@@ -222,10 +222,8 @@ internal fun Book.validate(retainHistory: Boolean = false) {
                 Kind.Shape -> {
                     require("color" in data)
                     val shape = data.text("kind")
-                    val a = data.dict("start").point
-                    val b = data.dict("end").point
-                    require(shape in listOf("rectangle", "line", "ellipse") && a != b && data.float("lineWidth") > 0)
-                    if (shape == "line") require("rotation" !in data) else require(a.x != b.x && a.y != b.y)
+                    require(shape in listOf("rectangle", "line", "ellipse") && data.validShapeEndpoints() && data.float("lineWidth") > 0)
+                    if (shape == "line") require("rotation" !in data)
                 }
             }
             if (layer.kind != Kind.Ink) {

@@ -16,6 +16,8 @@ import click.erikaalk.coloroskit.components.*
 import click.erikaalk.coloroskit.tokens.CoTokens
 
 internal enum class Symbol(val line: String, val solid: String? = null) {
+    Dock("M3 5H21V19H3ZM3 10H21M8 5V10M13 5V10"),
+    Grip("M6 9H18M6 15H18"),
     Books("M5 3.5H17.5Q20 3.5 20 6V18Q20 20.5 17.5 20.5H5Q3 20.5 3 18V6Q3 3.5 5 3.5ZM7.5 4V20 M11 8H16.5 M11 11H14",
         "M5 3H7V21H5Q2.5 21 2.5 18V6Q2.5 3 5 3ZM8.5 3H18Q21 3 21 6V18Q21 21 18 21H8.5ZM11 7V8.5H17.5V7ZM11 10V11.5H15V10Z"),
     Folder("M3 7V6Q3 4 5 4H9L11.5 6.5H19Q21 6.5 21 8.5V17Q21 20 18 20H6Q3 20 3 17V7ZM3 10H21",
