@@ -136,17 +136,16 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     private var prev = Pt.Zero
     private var down = Pt.Zero
     private var last = Pt.Zero
-    private var hover: Pt? = null
     private var preview: Path? = null
     private var offset: Transform? = null
     private var pivot = Pt.Zero
     private var pressure: PressEraser? = null
     private val inputHandler = Handler(Looper.getMainLooper())
     private val pressureDeadline = Runnable {
-        if (gesture == Gesture.Draw && pressure?.pressed == true && outline == null &&
+        // 笔尖静止时可能只有一次采样，等待期满再检查最新压力。
+        if (gesture == Gesture.Draw && pressure?.ready(raw.lastOrNull()?.pressure) == true && outline == null &&
             contactPage === ed.page && paper === ed.page && contactPosition == ed.positionKey &&
             layout === ed.layout && Option.Pressure in ed.writing.options) {
-            // 笔尖停住后系统可能不再发送采样，立即在最后一点显示橡皮。
             val point = raw.last()
             raw.clear()
             raw.add(point)
@@ -474,13 +473,10 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         return true
     }
 
-    override fun onHoverEvent(event: MotionEvent): Boolean {
-        if (event.getToolType(0) != MotionEvent.TOOL_TYPE_STYLUS && event.getToolType(0) != MotionEvent.TOOL_TYPE_ERASER)
-            return super.onHoverEvent(event)
-        hover = if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) null else local(Pt(event.x, event.y))
-        invalidate()
-        return true
-    }
+    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? =
+        if (event.isPen(pointerIndex)) PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+        else super.onResolvePointerIcon(event, pointerIndex)
+
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.actionMasked != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(event)
         if (formVisible || gesture != Gesture.Idle || positionKey != ed.positionKey || layout !== ed.layout) return true
@@ -525,7 +521,6 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         contactPosition = positionKey
         anchor = local(down)
         last = anchor
-        hover = null
         val erase = event.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER ||
             event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0
         actual = when {
@@ -911,7 +906,6 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
             else -> Unit
         }
         if (gesture == Gesture.Erase) canvas.drawCircle(last.x, last.y, actual.width / 2, line)
-        hover?.let { if (style.tool.isPen || style.tool.isEraser) canvas.drawCircle(it.x, it.y, style.width/2, line) }
         canvas.restore()
     }
     override fun onDraw(canvas: Canvas) {
