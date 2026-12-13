@@ -176,7 +176,7 @@ internal fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit, cancel: (()
     val creating = panel == Panel.Create
     val paper = remember(ed, panel) { if (creating) null else ed?.page }
     var name by remember { mutableStateOf("") }
-    var rule by remember { mutableStateOf(Ruling.read(paper?.paper ?: Paper.Ruled.template())) }
+    var rule by remember { mutableStateOf(paper?.ruling ?: Ruling.defaultGrid) }
     var sizeIndex by remember { mutableIntStateOf(0) }
     var landscape by remember { mutableStateOf(false) }
     var before by remember { mutableStateOf(false) }
@@ -188,15 +188,15 @@ internal fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit, cancel: (()
     }
     val w = if (landscape) dimensions.y else dimensions.x
     val h = if (landscape) dimensions.x else dimensions.y
-    var dark by remember { mutableStateOf(paper?.dark == true) }
+    var dark by remember { mutableStateOf(paper?.dark ?: true) }
     var spacing by remember(rule.paper) { mutableStateOf(false) }
     BackHandler(spacing) { spacing = false }
-    val preview = remember(rule, w, h, dark) { Sheet.blank(rule.key, w, h, dark) }
+    val preview = remember(rule, w, h, dark) { Sheet.blank(rule, w, h, dark) }
     val apply = textAction(when (panel) { Panel.Create -> "创建"; Panel.Insert -> "插入"; else -> "应用" }) {
         close()
         if (!creating && (ed !== desk.editor || ed?.page?.id != paper?.id)) return@textAction
         when (panel) {
-            Panel.Create -> desk.create(name.trim().ifBlank { suggested }, rule.key, w, h, dark)
+            Panel.Create -> desk.create(name.trim().ifBlank { suggested }, preview)
             Panel.Insert -> checkNotNull(ed).insert(listOf(preview), if (before) ed.index else ed.index + 1)
             else -> checkNotNull(ed).paper(rule, dark)
         }
@@ -217,7 +217,10 @@ internal fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit, cancel: (()
                 }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                CoSegmentedButton(Paper.entries.map { it.title }, rule.paper.ordinal, { rule = Ruling(Paper.entries[it]) },
+                CoSegmentedButton(Paper.entries.map { it.title }, rule.paper.ordinal, {
+                    val type = Paper.entries[it]
+                    if (type != rule.paper) rule = if (type == Paper.Grid) Ruling.defaultGrid else Ruling(type)
+                },
                     Modifier.fillMaxWidth())
                 if (panel != Panel.Paper) {
                     CoSegmentedButton(listOf(if (creating) "A4" else "同尺寸", "A5", "信纸"), sizeIndex,
@@ -230,9 +233,12 @@ internal fun PaperPanel(desk: Desk, panel: Panel, close: () -> Unit, cancel: (()
             Modifier.fillMaxWidth(), tiny = true)
         if (rule.paper != Paper.Blank) {
             val label = if (rule.paper == Paper.Ruled) "行距" else "格距"
-            CoChip("$label · ${millimeters(rule.gap.toFloat())}", spacing, { spacing = !spacing })
+            Chips {
+                CoChip("$label · ${millimeters(rule.pitch)}", spacing, { spacing = !spacing })
+                if (rule.paper == Paper.Grid) CoChip("小格纹", rule.smallGrid, { rule = Ruling.defaultGrid })
+            }
             if (spacing) RangeControl(label, rule.gap.toFloat(), 8f, 60f, 1f,
-                readout = millimeters(rule.gap.toFloat())) { rule = rule.copy(gap = it.roundToInt()) }
+                readout = millimeters(rule.pitch)) { rule = rule.copy(gap = it.roundToInt(), smallGrid = false) }
             CoText("线宽")
             Chips {
                 for (i in 1..4) CoChip(millimeters(i / 4f), i == rule.weight, { rule = rule.copy(weight = i) },

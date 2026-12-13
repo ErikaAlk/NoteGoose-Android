@@ -57,14 +57,29 @@ internal fun WritingSurface(desk: Desk, ed: Editor, feedback: PenFeedback, accen
 
 private enum class Gesture { Idle, Navigate, Draw, Select, Move, Scale, Erase, Shape, Place, Passage }
 
-private class VisiblePaper(val sheet: Sheet, val assets: PageAssets, painter: PageDrawing) {
-    val node = RenderNode("笔记页面").apply {
-        setPosition(0, 0, ceil(sheet.width).toInt(), ceil(sheet.height).toInt())
-        val canvas = beginRecording()
-        try {
-            painter.draw(canvas, sheet, assets)
-        } finally {
-            endRecording()
+private class VisiblePaper(val sheet: Sheet, val assets: PageAssets) {
+    private val nodes = Array(sheet.layerGroups) {
+        RenderNode("笔记页面").apply {
+            setPosition(0, 0, ceil(sheet.width).toInt(), ceil(sheet.height).toInt())
+        }
+    }
+    private val masks = LongArray(nodes.size)
+    fun draw(canvas: Canvas, painter: PageDrawing, trail: EraserTrail?) {
+        for (group in nodes.indices) {
+            val node = nodes[group]
+            val mask = trail?.mask(group) ?: 0L
+            if (!node.hasDisplayList() || mask != masks[group]) {
+                val recording = node.beginRecording()
+                try {
+                    val first = group * LAYERS_PER_GROUP
+                    painter.draw(recording, sheet, assets, trail = trail,
+                        first = first, end = min(sheet.layers.size, first + LAYERS_PER_GROUP))
+                } finally {
+                    node.endRecording()
+                }
+                masks[group] = mask
+            }
+            canvas.drawRenderNode(node)
         }
     }
 }
@@ -150,7 +165,7 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     private var multi = false
     private var focus: Pt? = null
     private var firstFocus: Pt? = null
-    private var erased = emptySet<String>()
+    private var erasing: EraserTrail? = null
     private lateinit var openUrl: (Uri) -> Unit
     private lateinit var dismissMenu: () -> Boolean
     private var dismissing = false
@@ -254,6 +269,7 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         origin += layout.relative(ed.index, index) * zoom
         ed.followPage(index)
         paper = ed.page
+        style = ed.style
         selected = ed.selection
         contentDescription = "笔记画布，第${index+1}页，${style.tool.title}"
     }
@@ -656,13 +672,9 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
     private fun scaleHandle(box: BoxPt) = paper.bounds.clamp(Pt(box.right, box.bottom) + Pt(7f, 7f) * (dp / zoom))
 
     private fun updateErase() {
-        val trail = sweepPath(raw.map { it.point }, actual.width)
-        preview = trail
-        if (actual.tool == Tool.Erase) {
-            val area = trail.box()
-            erased = paper.layers.filter { paper.erasable(it, false) && area.overlaps(it.bounds) &&
-                it.path.intersects(trail) }.mapTo(hashSetOf()) { it.id }
-        }
+        val trail = erasing ?: EraserTrail(paper, actual).also { erasing = it }
+        trail.update(raw)
+        preview = trail.preview
     }
 
     private fun finish() {
@@ -680,8 +692,8 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
                 }
             }
             Gesture.Shape -> paper.shapeLayer(actual, anchor, last)?.let { ed.add(it) }
-            Gesture.Erase -> preview?.let {
-                ed.erase(paper.erase(it, actual.tool == Tool.Partial), raw, actual)
+            Gesture.Erase -> erasing?.let {
+                ed.erase(it.finish(raw), raw, actual)
                 if (style.tool.isEraser && Option.Return in ed.writing.options) ed.use(ed.previousPen)
             }
             Gesture.Select -> {
@@ -801,7 +813,7 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         firstFocus = null
         predictor = null
         preview = null
-        erased = emptySet()
+        erasing = null
         offset = null
         updateSelectionFrame()
         invalidate()
@@ -832,22 +844,22 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         } else raw
         return Pen.draw(values, actual, false).path()
     }
-    private fun paintStatic(canvas: Canvas, sheet: Sheet, resources: PageAssets) {
+    private fun paintStatic(canvas: Canvas, sheet: Sheet, resources: PageAssets, trail: EraserTrail? = null) {
         if (!canvas.isHardwareAccelerated) {
-            painter.draw(canvas, sheet, resources)
+            painter.draw(canvas, sheet, resources, trail = trail)
             return
         }
         var record = visiblePapers[sheet.id]
-        if (record == null || record.sheet !== sheet || record.assets !== resources || !record.node.hasDisplayList()) {
-            record = VisiblePaper(sheet, resources, painter)
+        if (record == null || record.sheet !== sheet || record.assets !== resources) {
+            record = VisiblePaper(sheet, resources)
             visiblePapers[sheet.id] = record
         }
-        canvas.drawRenderNode(record.node)
+        record.draw(canvas, painter, trail)
     }
 
     private fun paintPage(canvas: Canvas, path: Path?) {
-        if (offset == null && erased.isEmpty()) paintStatic(canvas, paper, assets)
-        else painter.draw(canvas, paper, assets, selected = selected, preview = offset, hidden = erased)
+        if (offset == null) paintStatic(canvas, paper, assets, erasing)
+        else painter.draw(canvas, paper, assets, selected = selected, preview = offset)
         canvas.save()
         canvas.clipRect(paper.bounds.rect)
         val line = linePaint(dp * 1.4f / zoom, accent)
@@ -872,7 +884,8 @@ internal class InkView(context: Context, private val ed: Editor, private val fee
         if (path != null) when (gesture) {
             Gesture.Draw -> canvas.drawPath(path, inkPaint(actual.color, actual.tool.brushKind))
             Gesture.Shape -> canvas.drawPath(path, linePaint(actual.width, inkColor(actual.color)))
-            Gesture.Erase -> canvas.drawPath(path, shade)
+            Gesture.Erase -> if (path.isEmpty) canvas.drawCircle(last.x, last.y, actual.width / 2, shade)
+                else canvas.drawPath(path, linePaint(actual.width, shade.color))
             Gesture.Select -> {
                 line.pathEffect = DashPathEffect(floatArrayOf(dp * 6 / zoom, dp * 4 / zoom), 0f)
                 canvas.drawPath(path, shade)

@@ -94,13 +94,99 @@ class NotebookIntegrityTest {
             assertTrue(brightness((100 * scale).toInt(), (80 * scale).toInt()) > 210)
             fun grid(index: Int): Int {
                 val x = (18 * index * scale).toInt()
-                val center = (x-3..x+3).maxBy { brightness(it, 20) }
-                assertTrue(brightness(center, 20) > brightness(center - 4, 20) + 15)
+                val y = (25 * scale).toInt()
+                val center = (x-3..x+3).maxBy { brightness(it, y) }
+                assertTrue(brightness(center, y) > brightness(center - 4, y) + 15)
+                assertEquals(brightness(20, 20), brightness(center, 20))
                 return center
             }
             assertEquals(63.5f, (grid(11) - grid(1)) / scale * MM_PER_POINT, .13f)
             image.recycle()
             lib.verifyIndex()
+        }
+    }
+
+    @Test fun boundedGrid(): Unit = cache.stage { temp ->
+        val dir = temp.resolve("方格")
+        Library(dir).use { lib ->
+            val book = lib.importBook(Book.create("小格纹", listOf(Sheet.blank())))
+            val ed = lib.edit(book)
+            assertEquals(Ruling.defaultGrid, ed.page.ruling)
+            assertTrue(ed.page.dark)
+            val image = ed.page.render(dir, ed.book, 3368)
+            val base = android.graphics.Color.rgb(57, 57, 57)
+            fun lines(length: Int, pixel: (Int) -> Int): List<Int> {
+                val starts = (1 until length).filter { pixel(it) != base && pixel(it-1) == base }
+                assertTrue(starts.first() in 82..92)
+                assertTrue(length - starts.last() in 82..92)
+                assertTrue(starts.zipWithNext().all { (a,b) -> b - a in 60..63 })
+                return starts
+            }
+            val x = lines(image.width) { image.getPixel(it, 120) }
+            val y = lines(image.height) { image.getPixel(120, it) }
+            assertEquals(37, x.size)
+            assertEquals(53, y.size)
+            for (i in x) {
+                assertEquals(base, image.getPixel(i, 30))
+                assertEquals(base, image.getPixel(i, image.height - 30))
+            }
+            for (j in y) {
+                assertEquals(base, image.getPixel(30, j))
+                assertEquals(base, image.getPixel(image.width - 30, j))
+            }
+            image.recycle()
+            ed.paper(Ruling(Paper.Grid, 15, 1))
+            assertFalse(lib.read(book.id).pages.single().ruling.smallGrid)
+            ed.undo()
+            assertEquals(Ruling.defaultGrid, ed.page.ruling)
+            ed.finishStroke(listOf(Sample(Pt(100f, 610f), 0.0, null, null, null),
+                Sample(Pt(120f, 610f), .02, null, null, null)), Tool.Pen.defaults, null)
+            val export = temp.resolve("方格.ngexport")
+            Exchange.export(lib.read(book.id), dir, export)
+            val pages = Exchange.importBook(export, temp.resolve("导入")).pages
+            assertEquals(2, pages.size)
+            assertTrue(pages.all { it.dark && it.ruling == Ruling.defaultGrid })
+        }
+    }
+
+    @Test fun inkOnMixedPaper(): Unit = cache.stage { temp ->
+        Library(temp.resolve("笔色")).use { lib ->
+            val book = lib.importBook(Book.create("深浅纸", listOf(Sheet.blank())))
+            val settings = "paper-" + book.id
+            val ed = lib.edit(book, settings)
+            val tray = ed.writing
+            tray.switch(tray.groups.last())
+            tray.update(tray.group.pens, "夜间")
+            ed.use(Tool.Marker)
+            ed.startOnDarkPaper()
+            assertEquals("#FFFFFF", ed.style.color)
+            assertEquals(ed.tool, ed.previousPen)
+            ed.paper(Ruling(Paper.Blank), false)
+            assertEquals("graphite.v1", ed.style.color)
+            ed.undo()
+            assertEquals("#FFFFFF", ed.style.color)
+            ed.insert(listOf(Sheet.blank("blank.v1")))
+            assertEquals("graphite.v1", ed.style.color)
+            ed.followPage(0)
+            assertEquals("#FFFFFF", ed.style.color)
+            val reopened = lib.edit(lib.read(book.id), settings)
+            reopened.go(0)
+            assertEquals("#FFFFFF", reopened.style.color)
+            val chosen = reopened.writing.group.pens.last()
+            reopened.pick(chosen)
+            reopened.go(1)
+            assertEquals(chosen.style, reopened.style)
+            reopened.writing.remove()
+            reopened.writing.update(reopened.writing.group.pens.take(1))
+            val next = lib.importBook(Book.create("单支笔", listOf(Sheet.blank(), Sheet.blank("blank.v1"))))
+            val single = lib.edit(next, settings)
+            single.startOnDarkPaper()
+            assertEquals("#FFFFFF", single.style.color)
+            single.use(Tool.Erase)
+            single.use(single.previousPen)
+            single.go(1)
+            assertEquals("graphite.v1", single.style.color)
+            instrument.targetContext.deleteSharedPreferences(settings)
         }
     }
 
@@ -283,19 +369,118 @@ class NotebookIntegrityTest {
         assertEquals(Tool.Ellipse, recognize(circle, 24f)?.tool)
     }
 
-    @Test fun pressAtStrokeStart() {
+    @Test fun continuousErase(): Unit = cache.stage { temp ->
+        Library(temp.resolve("连续擦除")).use { lib ->
+            val pen = Tool.Pen.defaults
+            val strokes = List(40) { row ->
+                val samples = List(41) { i ->
+                    Sample(Pt(100f + 10 * i, 100f + row * 16), i * .01, null, null, null)
+                }
+                Pen.draw(samples, pen, true).stroke(samples, pen)
+            }
+            val locked = setOf(strokes[8].id)
+            val sheet = Sheet.blank("blank.v1").copy(layers = strokes, locked = locked)
+            val book = lib.importBook(Book.create("连续擦除", listOf(sheet)))
+            val settings = "erase-" + book.id
+            val ed = lib.edit(book, settings)
+            val context = instrument.targetContext
+            val scope = MainScope()
+            ed.finger(true)
+            ed.use(Tool.Erase)
+            ed.go(0, Anchor(ed.page.id, ed.page.bounds.center, 1f / context.resources.displayMetrics.density))
+            instrument.runOnMainSync {
+                val canvas = InkView(context, ed, PenFeedback(context, scope))
+                canvas.show(ed.page, emptyMap(), ed.layout, ed.style, ed.positionKey,
+                    ed.selection, ed.finger, false, null, 0f, 0f, 0, 0, { error("意外打开链接") }, { false })
+                canvas.layout(0, 0, 595, 842)
+                val start = android.os.SystemClock.uptimeMillis()
+                fun send(action: Int, i: Int) {
+                    val event = MotionEvent.obtain(start, start + i * 5L, action,
+                        240f + kotlin.math.abs(i % 24 - 12) * 6f, 80f + 4 * i, 0)
+                    canvas.onTouchEvent(event)
+                    event.recycle()
+                }
+                send(MotionEvent.ACTION_DOWN, 0)
+                send(MotionEvent.ACTION_MOVE, 60)
+                send(MotionEvent.ACTION_CANCEL, 60)
+                assertEquals(40, ed.page.layers.size)
+                send(MotionEvent.ACTION_DOWN, 0)
+                val times = List(4) { block ->
+                    val begin = System.nanoTime()
+                    repeat(42) { send(MotionEvent.ACTION_MOVE, block * 42 + it + 1) }
+                    (System.nanoTime() - begin) / 1000
+                }
+                android.util.Log.i("ContinuousErase", "每 42 次移动耗时（微秒） $times")
+                send(MotionEvent.ACTION_UP, 168)
+                assertTrue(times.toString(), times.last() < 200_000)
+            }
+            assertEquals(locked.single(), lib.read(book.id).pages.single().layers.single().id)
+            ed.undo()
+            assertEquals(strokes.map { it.id }, lib.read(book.id).pages.single().layers.map { it.id })
+            ed.redo()
+            assertEquals(locked, ed.page.locked)
+            assertEquals(1, ed.page.layers.size)
+            scope.cancel()
+            context.deleteSharedPreferences(settings)
+        }
+    }
+
+    @Test fun eraseAcrossGroups() {
+        val pen = Tool.Pen.defaults.copy(width = 3f)
+        val layers = List(130) { index ->
+            val y = 20f + 6 * index
+            val samples = listOf(Sample(Pt(50f, y), 0.0, null, null, null), Sample(Pt(200f, y), .1, null, null, null))
+            Pen.draw(samples, pen, true).stroke(samples, pen)
+        }
+        val sheet = Sheet.blank("blank.v1").copy(layers = layers)
+        val trail = EraserTrail(sheet, Tool.Erase.defaults.copy(width = 3f))
+        val samples = listOf(63, 64, 128).mapIndexed { i, row ->
+            Sample(Pt(120f, 20f + 6 * row), i * .05, null, null, null)
+        }
+        trail.update(samples.take(1))
+        assertTrue(trail.erased(63))
+        assertFalse(trail.erased(64))
+        trail.update(samples)
+        val expected = layers.filterIndexed { i, _ -> i !in 63..128 }
+        assertEquals(expected, trail.finish(samples).layers)
+        val preview = Bitmap.createBitmap(595, 842, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(preview)
+        val painter = PageDrawing()
+        for (group in 0 until sheet.layerGroups) {
+            val first = group * LAYERS_PER_GROUP
+            painter.draw(canvas, sheet, PageAssets(), trail = trail, first = first,
+                end = minOf(layers.size, first + LAYERS_PER_GROUP))
+        }
+        for (i in layers.indices) assertEquals(i in 63..128,
+            preview.getPixel(120, 20 + 6 * i) == android.graphics.Color.WHITE)
+        preview.recycle()
+    }
+
+    @Test fun pressAfterPause() {
         val down = Pt(1072f, 500f)
         fun press(sensitivity: Float = 20f) = PressEraser(down, 12f, sensitivity)
         val gate = press()
         assertFalse(gate.accepts(down, .01, .3f))
-        assertTrue(gate.accepts(Pt(1074f, 501f), .12, .95f))
+        assertFalse(gate.accepts(Pt(1074f, 501f), .12, .95f))
+        assertFalse(gate.accepts(down, .35, .98f))
+        assertFalse(gate.accepts(down, .4, .3f))
+        assertTrue(gate.accepts(down, .55, .95f))
+        val hard = press()
+        assertFalse(hard.accepts(down, 0.0, 1f))
+        assertFalse(hard.accepts(down, .3, .82f))
+        assertFalse(hard.accepts(down, .5, .96f))
         val moving = press()
-        assertFalse(moving.accepts(Pt(1132f, 500f), .12, .95f))
-        assertFalse(moving.accepts(down, .15, .95f))
-        assertFalse(press().accepts(down, .4, .95f))
-        assertFalse(press().accepts(down, .12, .72f))
-        assertTrue(press(60f).accepts(down, .12, .72f))
-        assertFalse(press(100f).accepts(down, .12, null))
+        assertFalse(moving.accepts(Pt(1132f, 500f), .12, .3f))
+        assertFalse(moving.accepts(down, .4, .3f))
+        assertFalse(moving.accepts(down, .5, .95f))
+        val light = press()
+        assertFalse(light.accepts(down, 0.0, .3f))
+        assertFalse(light.accepts(down, .4, .72f))
+        assertTrue(light.accepts(down, .45, .95f))
+        val sensitive = press(60f)
+        assertFalse(sensitive.accepts(down, 0.0, .3f))
+        assertTrue(sensitive.accepts(down, .7, .72f))
+        assertFalse(press(100f).accepts(down, .4, null))
     }
 
     @Test fun pullToAppend() {
@@ -399,8 +584,13 @@ class NotebookIntegrityTest {
         val pen = Tool.Pen.defaults.copy(width = 10f)
         val stroke = Pen.draw(samples, pen, true).stroke(samples, pen)
         val sheet = Sheet.blank("blank.v1", 200f, 200f).copy(layers = listOf(stroke))
-        val eraser = sweepPath(listOf(Pt(100f, 80f), Pt(100f, 120f)), 20f)
-        val changed = sheet.erase(eraser, true)
+        val points = listOf(Pt(100f, 80f), Pt(100f, 120f))
+        val eraser = sweepPath(points, 20f)
+        val trail = EraserTrail(sheet, Tool.Partial.defaults.copy(width = 20f))
+        val moves = points.mapIndexed { i, p -> Sample(p, i * .1, null, null, null) }
+        trail.update(moves.take(1))
+        trail.update(moves)
+        val changed = trail.finish(moves)
         val split = changed.layers.single()
         assertFalse(split.path.intersects(sweepPath(listOf(Pt(100f, 100f)), 6f)))
         assertTrue(split.path.intersects(sweepPath(listOf(Pt(30f, 100f)), 4f)))

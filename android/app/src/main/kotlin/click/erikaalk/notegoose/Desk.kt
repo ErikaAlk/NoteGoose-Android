@@ -290,7 +290,7 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
         val uri = if (intent.action == Intent.ACTION_SEND)
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java) else intent.data
         if (intent.action == "android.intent.action.CREATE_NOTE") {
-            create("速记", Paper.Blank.template())
+            create("速记", Sheet.blank())
         } else if (uri?.scheme == "content") import(uri, Pick.Import)
     }
 
@@ -346,14 +346,15 @@ internal class Desk(private val app: Application, state: SavedStateHandle) : And
         load()
         message = "已移到《${target.title}》"
     }
-    fun create(title: String, paper: String, width: Float = 595f, height: Float = 842f, dark: Boolean = false) {
+    fun create(title: String, page: Sheet) {
         val folder = targetFolder
         editor?.savePosition()
         work("正在创建笔记") {
             val created = db {
-                importBook(Book.create(title, listOf(Sheet.blank(paper, width, height, dark))), folder).also { visit(it.id) }
+                importBook(Book.create(title, listOf(page)), folder).also { visit(it.id) }
             }
             bind(created, null)
+            if (page.dark) checkNotNull(editor).startOnDarkPaper()
             load()
         }
     }

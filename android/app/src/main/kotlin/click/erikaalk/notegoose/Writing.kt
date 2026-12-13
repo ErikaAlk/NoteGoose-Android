@@ -32,6 +32,8 @@ internal class Writing(private val prefs: SharedPreferences, book: String) {
         private set
     var current by mutableStateOf(group.pens.find { it.id == prefs.getString("$key.${group.id}", null) })
         private set
+    var followsPaper = prefs.getBoolean("$key.followPaper", false)
+        private set
     var edge by mutableStateOf(Edge.valueOf(prefs.getString("dock", null) ?: Edge.Top.name))
         private set
     var place by mutableStateOf(TrayPlace(prefs.getString("trayEdge", "Left")!!.takeIf { it.isNotEmpty() }?.let(Edge::valueOf),
@@ -79,8 +81,26 @@ internal class Writing(private val prefs: SharedPreferences, book: String) {
     }
     fun choose(pen: PenSlot?) {
         require(pen == null || pen in group.pens)
+        followsPaper = false
         current = pen
-        prefs.edit().putString(key, group.id).putString("$key.${group.id}", pen?.id).apply()
+        prefs.edit().remove("$key.followPaper").putString(key, group.id).putString("$key.${group.id}", pen?.id).apply()
+    }
+    fun paperPen(dark: Boolean): BrushStyle {
+        if (!followsPaper) {
+            followsPaper = true
+            prefs.edit().putBoolean("$key.followPaper", true).apply()
+        }
+        // 分组可以重命名或重排，按墨水亮度选择深浅纸上最清晰的普通笔。
+        fun brightness(pen: PenSlot) = android.graphics.Color.luminance(inkColor(pen.style.color))
+        val pen = groups.flatMap { it.pens }.filter { it.style.tool != Tool.Marker }
+            .maxByOrNull { if (dark) brightness(it) else -brightness(it) }
+        if (pen == null || dark && brightness(pen) < .35f || !dark && brightness(pen) > .25f) {
+            current = null
+            return Tool.Fountain.defaults.copy(color = if (dark) "#FFFFFF" else "graphite.v1", width = .45f / MM_PER_POINT)
+        }
+        group = groups.first { pen in it.pens }
+        current = pen
+        return pen.style
     }
     fun switch(to: PenGroup): PenSlot {
         group = to
