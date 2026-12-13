@@ -18,7 +18,8 @@ internal fun Sheet.command(type: String, vararg args: Pair<String, Any?>,
 // 保留原版页面版式请求的边界字段，新纸张随页面几何信息一同保存和撤销。
 internal fun Sheet.changePaper(rule: Ruling, dark: Boolean = this.dark): Pair<Sheet, PageRequest> {
     require(pdfIndex == null)
-    return copy(meta = meta.update("template" to rule.key, "androidDarkPaper" to true.takeIf { dark })) to
+    return copy(meta = meta.update("template" to rule.key, "androidDarkPaper" to true.takeIf { dark },
+        "androidSmallGrid" to true.takeIf { rule.smallGrid })) to
         command("resizePage", "bounds" to bounds.record(), "template" to rule.key, name = "setPaper")
 }
 
@@ -113,7 +114,8 @@ private fun Sheet.inverseOf(current: Sheet, library: Library, replay: Fields?): 
     if (meta.plist["bookmarks"] != current.meta.plist["bookmarks"]) {
         return fields("bookmarks" to fields("page" to id, "rows" to meta.list("bookmarks")))
     }
-    if (map.plist != current.map.plist || paper != current.paper || dark != current.dark) {
+    if (map.plist != current.map.plist || paper != current.paper || dark != current.dark ||
+        meta.flag("androidSmallGrid") != current.meta.flag("androidSmallGrid")) {
         return fields("pageGeometry" to fields("_0" to meta, "objects" to layers.map { it.objectRecord() }))
     }
     val before = layers.associateBy { it.id }

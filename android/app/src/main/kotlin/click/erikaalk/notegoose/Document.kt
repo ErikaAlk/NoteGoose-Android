@@ -167,9 +167,12 @@ internal data class Sheet(
     }
 
     companion object {
-        fun blank(template: String, width: Float = 595f, height: Float = 842f, dark: Boolean = false) = Sheet(fields(
+        fun blank(template: String, width: Float = 595f, height: Float = 842f, dark: Boolean = false) =
+            blank(Ruling.read(template), width, height, dark)
+        fun blank(rule: Ruling = Ruling.defaultGrid, width: Float = 595f, height: Float = 842f, dark: Boolean = true) = Sheet(fields(
             "androidDarkPaper" to true.takeIf { dark },
-            "id" to uuid(), "template" to template,
+            "androidSmallGrid" to true.takeIf { rule.smallGrid },
+            "id" to uuid(), "template" to rule.key,
             "mapping" to fields("rotation" to 0, "crop" to BoxPt(0f, 0f, width, height).record())
         ))
         fun read(record: Fields): Sheet {

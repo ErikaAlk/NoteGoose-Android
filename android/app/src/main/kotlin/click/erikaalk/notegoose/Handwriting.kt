@@ -4,11 +4,18 @@ import kotlin.math.*
 
 internal class PressEraser(private val down: Pt, private val radius: Float, sensitivity: Float) {
     private val threshold = .94f - .005f * sensitivity
-    private var armed = true
+    private var moved = false
+    private var light = false
     fun accepts(screen: Pt, elapsed: Double, pressure: Float?): Boolean {
-        if (!armed) return false
-        if (elapsed > .32 || screen.distance(down) > radius) armed = false
-        return armed && pressure != null && pressure >= threshold
+        if (moved) return false
+        moved = screen.distance(down) > radius
+        if (moved || pressure == null) return false
+        // 提前重按会消耗这次加压，必须明显松力后才能再次触发。
+        if (pressure <= threshold - .1f) light = true
+        if (pressure < threshold) return false
+        val accept = light && elapsed >= .25
+        light = false
+        return accept
     }
 }
 

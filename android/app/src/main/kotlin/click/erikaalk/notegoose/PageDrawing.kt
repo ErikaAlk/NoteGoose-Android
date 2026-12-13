@@ -12,9 +12,13 @@ import android.text.style.*
 import java.io.File
 import kotlin.math.*
 
-internal data class Ruling(val paper: Paper, val gap: Int = paper.spacing, val weight: Int = 2) {
+internal data class Ruling(val paper: Paper, val gap: Int = paper.spacing, val weight: Int = 2,
+                           val smallGrid: Boolean = false) {
     val key get() = paper.template(gap, weight)
+    // 文件模板用整数点表示格距。小格纹另存标记，保留实测的格距和居中的边界。
+    val pitch get() = if (smallGrid) 15.34f else gap.toFloat()
     companion object {
+        val defaultGrid = Ruling(Paper.Grid, 15, 1, smallGrid = true)
         fun read(key: String): Ruling {
             val parts = key.split('.')
             val paper = Paper.entries.first { it.key == parts.first() }
@@ -25,6 +29,11 @@ internal data class Ruling(val paper: Paper, val gap: Int = paper.spacing, val w
             }
         }
     }
+}
+
+internal val Sheet.ruling get() = Ruling.read(paper).let {
+    if (it.paper == Paper.Grid && it.gap == Ruling.defaultGrid.gap && meta.flag("androidSmallGrid"))
+        it.copy(smallGrid = true) else it
 }
 
 private class FixedSpacing(private val ratio: Float) : LineHeightSpan {
@@ -156,24 +165,36 @@ internal class PageDrawing {
     private val paints = android.util.LruCache<Pair<String?, String?>, Paint>(64)
 
     private fun paper(canvas: Canvas, page: Sheet) {
-        val rule = Ruling.read(page.paper)
+        val rule = page.ruling
         if (rule.paper == Paper.Blank) return
-        val pen = linePaint(rule.weight / 4f, if (page.dark) Color.rgb(79, 84, 92) else Color.rgb(194, 194, 194))
+        val color = when {
+            !page.dark -> Color.rgb(194, 194, 194)
+            rule.smallGrid -> Color.rgb(121, 121, 121)
+            else -> Color.rgb(79, 84, 92)
+        }
+        val pen = linePaint(rule.weight / 4f, color)
         val physical = page.original
-        val toPaper = page.map.mapping.into(physical)
-        val bounds = boxOf(toPaper(Pt.Zero), toPaper(Pt(page.width, page.height)))
         canvas.save()
         canvas.concat(physical.into(page.map.mapping).matrix)
-        var y = (floor(bounds.y / rule.gap) + 1) * rule.gap
-        while (y < bounds.bottom) {
-            canvas.drawLine(bounds.x, y, bounds.right, y, pen)
-            y += rule.gap
-        }
         if (rule.paper == Paper.Grid) {
-            var x = (floor(bounds.x / rule.gap) + 1) * rule.gap
-            while (x < bounds.right) {
-                canvas.drawLine(x, bounds.y, x, bounds.bottom, pen)
-                x += rule.gap
+            val step = rule.pitch
+            val columns = floor(physical.width / step).toInt() - 2
+            val rows = floor(physical.height / step).toInt() - 2
+            if (columns > 0 && rows > 0) {
+                // 旧模板保持原始坐标，已有笔迹仍能贴合格线。
+                val left = if (rule.smallGrid) (physical.width - columns * step) / 2 else step
+                val top = if (rule.smallGrid) (physical.height - rows * step) / 2 else step
+                val right = left + columns * step
+                val bottom = top + rows * step
+                for (i in 0..columns) canvas.drawLine(left + i * step, top, left + i * step, bottom, pen)
+                for (i in 0..rows) canvas.drawLine(left, top + i * step, right, top + i * step, pen)
+            }
+        } else {
+            val bounds = physical.canonical(page.crop)
+            var y = (floor(bounds.y / rule.gap) + 1) * rule.gap
+            while (y < bounds.bottom) {
+                canvas.drawLine(bounds.x, y, bounds.right, y, pen)
+                y += rule.gap
             }
         }
         canvas.restore()
@@ -207,16 +228,22 @@ internal class PageDrawing {
     }
 
     fun draw(canvas: Canvas, page: Sheet, assets: PageAssets, overlay: Boolean = false,
-             selected: Set<String> = emptySet(), preview: Transform? = null, hidden: Set<String> = emptySet()) {
+             selected: Set<String> = emptySet(), preview: Transform? = null, trail: EraserTrail? = null,
+             first: Int = 0, end: Int = page.layers.size) {
         canvas.save()
         canvas.clipRect(0f, 0f, page.width, page.height)
-        if (!overlay) {
-            canvas.drawColor(if (page.dark) Color.rgb(38, 41, 47) else Color.WHITE)
+        if (first == 0 && !overlay) {
+            canvas.drawColor(when {
+                !page.dark -> Color.WHITE
+                page.ruling.smallGrid -> Color.rgb(57, 57, 57)
+                else -> Color.rgb(38, 41, 47)
+            })
             assets.background?.let { canvas.drawBitmap(it, null, page.bounds.rect, bitmapPaint) }
         }
-        if (page.pdfIndex == null) paper(canvas, page)
-        for (layer in page.layers) {
-            if (layer.id in hidden) continue
+        if (first == 0 && page.pdfIndex == null) paper(canvas, page)
+        for (i in first until end) {
+            if (trail?.erased(i) == true) continue
+            val layer = page.layers[i]
             if (preview != null && layer.id in selected) {
                 canvas.save()
                 canvas.concat(preview.matrix)

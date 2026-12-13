@@ -92,7 +92,7 @@ internal class Editor(
         for (tool in Tool.entries) {
             styles[tool] = prefs.getString(tool.name, null)?.let(::readStyle) ?: tool.defaults
         }
-        writing.current?.let { pen ->
+        if (writing.followsPaper) matchPaper() else writing.current?.let { pen ->
             val marker = previousPen == Tool.Marker
             restorePen(pen)
             if (tool.isPen && tool != Tool.Marker) tool = pen.style.tool
@@ -102,6 +102,7 @@ internal class Editor(
 
     fun style(tool: Tool) = styles.getValue(tool)
     fun configure(style: BrushStyle) {
+        if (writing.followsPaper && style.tool == writingPen) writing.choose(writing.current)
         styles[style.tool] = style
         val pen = writing.current
         if (pen != null && pen.style.tool == style.tool) {
@@ -109,6 +110,19 @@ internal class Editor(
             return
         }
         prefs.edit().putString(style.tool.name, encode(style)).apply()
+    }
+    fun startOnDarkPaper() {
+        matchPaper()
+        tool = writingPen
+        previousPen = writingPen
+        prefs.edit().putString(toolKey, tool.name).putString("$toolKey.pen", previousPen.name).apply()
+    }
+    private fun matchPaper() {
+        val ink = writing.paperPen(page.dark)
+        styles[ink.tool] = ink
+        writingPen = ink.tool
+        if (previousPen != Tool.Marker) previousPen = ink.tool
+        if (tool.isPen && tool != Tool.Marker) tool = ink.tool
     }
     private fun restorePen(pen: PenSlot) {
         styles[pen.style.tool] = pen.style
@@ -123,7 +137,8 @@ internal class Editor(
     fun toggleLasso() = use(if (tool == Tool.Lasso) previousPen else Tool.Lasso)
     fun use(tool: Tool) {
         clearPassage()
-        if (tool.isPen && tool != Tool.Marker && writing.current?.style?.tool != tool) writing.choose(null)
+        val currentPen = if (writing.followsPaper) writingPen else writing.current?.style?.tool
+        if (tool.isPen && tool != Tool.Marker && currentPen != tool) writing.choose(null)
         if (tool.isEraser) writing.eraser(tool)
         if (tool.isPen) previousPen = tool
         if (tool.isPen && tool != Tool.Marker) writingPen = tool
@@ -160,7 +175,9 @@ internal class Editor(
         anchor?.let { pageViews[it.pageID] = it }
         clearPassage()
         mark(book.pages[to].id, null)
+        val dark = page.dark
         index = to
+        if (writing.followsPaper && dark != page.dark) matchPaper()
         selection = emptySet()
         match = emptyList()
     }
@@ -170,6 +187,7 @@ internal class Editor(
         clearPassage()
         if (to != index) mark(book.pages[to].id, null)
         index = to
+        if (writing.followsPaper) matchPaper()
         visible = listOf(to)
         selection = emptySet()
         match = boxes
@@ -197,6 +215,7 @@ internal class Editor(
             go(focus, anchor?.let { it.copy(point = newPage.bounds.clamp(transform(it.point))) })
         } else {
             index = focus
+            if (writing.followsPaper && oldPage.dark != newPage.dark) matchPaper()
             selection = selection.intersect(newPage.layers.map { it.id }.toSet()) - newPage.locked
         }
         history = availability
@@ -244,12 +263,12 @@ internal class Editor(
     fun erase(next: Sheet, trail: List<Sample>, style: BrushStyle) {
         if (next === page) return
         val remaining = next.layers.mapTo(hashSetOf()) { it.id }
-        val removed = page.layers.map { it.id }.filterNot { it in remaining }
+        val removed = page.layers.filterNot { it.id in remaining }
         val action = if (style.tool == Tool.Partial) page.command("partialErase",
-            "trail" to trail.map { it.point.record() }, "wholeIDs" to removed.ifEmpty { null }, "radius" to style.width / 2)
-        else if (page.layers.any { it.kind == Kind.Shape && it.id in removed })
-            page.command("deleteObjects", "refs" to page.layers.filter { it.id in removed }.map { it.ref })
-        else page.command("eraseStrokes", "ids" to removed)
+            "trail" to trail.map { it.point.record() }, "wholeIDs" to removed.map { it.id }.ifEmpty { null }, "radius" to style.width / 2)
+        else if (removed.any { it.kind == Kind.Shape })
+            page.command("deleteObjects", "refs" to removed.map { it.ref })
+        else page.command("eraseStrokes", "ids" to removed.map { it.id })
         replace(next, action)
     }
     fun attach(take: Take) = change(take.attach(book), page.command("attachAudio", "clip" to take.clip, target = take.clip.id))
@@ -353,7 +372,7 @@ internal class Editor(
             fields("relativeTo" to page.id, "side" to if (at == index) "before" else "after",
                 "template" to inserted.paper), "insert"), focus)
     }
-    private fun continuation() = Sheet.blank(page.paper, page.width, page.height, page.dark)
+    private fun continuation() = Sheet.blank(page.ruling, page.width, page.height, page.dark)
 
     fun finishStroke(samples: List<Sample>, brush: BrushStyle, formed: Layer?) {
         val ink = Pen.draw(samples, brush, true).stroke(samples, brush)
@@ -428,7 +447,7 @@ internal class Editor(
     }
     fun cover(at: Int) = metadata(book.copy(meta = book.meta.update("coverPageID" to book.pages[at].id)))
     fun paper(rule: Ruling, dark: Boolean = page.dark) {
-        if (page.paper != rule.key || page.dark != dark) {
+        if (page.ruling != rule || page.dark != dark) {
             val (sheet, action) = page.changePaper(rule, dark)
             replace(sheet, action)
         }

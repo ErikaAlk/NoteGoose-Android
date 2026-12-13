@@ -337,6 +337,45 @@ internal fun Path.contours(): List<List<Pt>> {
 internal fun Sheet.erasable(layer: Layer, partial: Boolean) =
     (layer.kind == Kind.Ink || !partial && layer.kind == Kind.Shape) && layer.id !in locked
 
+// 每个绘制缓存对应一个 Long，每位标记一层。空页保留一组用于绘制纸面。
+internal const val LAYERS_PER_GROUP = Long.SIZE_BITS
+internal val Sheet.layerGroups get() = 1 + (layers.size - 1).coerceAtLeast(0) / LAYERS_PER_GROUP
+
+internal class EraserTrail(private val sheet: Sheet, private val style: BrushStyle) {
+    val preview = Path()
+    private val hidden = LongArray(sheet.layerGroups)
+    private var consumed = 0
+    fun mask(group: Int) = hidden[group]
+    private fun bit(index: Int) = 1L shl (index % LAYERS_PER_GROUP)
+    fun erased(index: Int) = mask(index / LAYERS_PER_GROUP) and bit(index) != 0L
+
+    fun update(samples: List<Sample>) {
+        if (samples.size == consumed) return
+        val start = max(0, consumed - 1)
+        val points = samples.subList(start, samples.size).map { it.point }
+        if (consumed == 0) preview.moveTo(points.first().x, points.first().y)
+        consumed = samples.size
+        for (i in 1 until points.size) preview.lineTo(points[i].x, points[i].y)
+        if (style.tool == Tool.Partial) return
+        val sweep = sweepPath(points, style.width)
+        val area = sweep.box()
+        for (i in sheet.layers.indices) {
+            val layer = sheet.layers[i]
+            if (!erased(i) && area.overlaps(layer.bounds) && sheet.erasable(layer, false) &&
+                sweep.intersects(layer.path)) {
+                val group = i / LAYERS_PER_GROUP
+                hidden[group] = hidden[group] or bit(i)
+            }
+        }
+    }
+
+    fun finish(samples: List<Sample>): Sheet {
+        if (style.tool == Tool.Partial) return sheet.erase(sweepPath(samples.map { it.point }, style.width), true)
+        if (hidden.all { it == 0L }) return sheet
+        return sheet.copy(layers = sheet.layers.filterIndexed { i, _ -> !erased(i) })
+    }
+}
+
 internal fun Sheet.erase(path: Path, partial: Boolean): Sheet {
     val area = path.box()
     var changed = false
