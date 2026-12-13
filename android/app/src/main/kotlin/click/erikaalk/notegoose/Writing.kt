@@ -110,5 +110,5 @@ internal class Writing(private val prefs: SharedPreferences, book: String) {
 internal enum class Option(val title: String, val initial: Boolean = true) {
     Pressure("压感橡皮"), Return("擦后返回原笔"), Shape("一笔成型"), Force("成型粗细跟随压感"),
     DoublePen("笔身双击切换套索"), DoubleFinger("单指双击缩放", false), Free("纸张自由移动"),
-    Swipe("滑动新增页面", false), Continue("自动续页", false)
+    Swipe("滑动新增页面"), Continue("自动新增页面")
 }

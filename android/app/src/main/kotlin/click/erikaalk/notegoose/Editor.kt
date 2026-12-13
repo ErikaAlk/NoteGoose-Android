@@ -48,6 +48,7 @@ internal class Editor(
     var zoomPercent by mutableIntStateOf(100)
     var positionKey by mutableIntStateOf(0)
         private set
+    var pagePull by mutableStateOf(PagePull.Idle)
     var selection by mutableStateOf(emptySet<String>())
     var selectionFrame by mutableStateOf<BoxPt?>(null)
     var pageSelection by mutableStateOf<Set<String>?>(null)
@@ -345,20 +346,36 @@ internal class Editor(
         replace(page.copy(locked = if (locked) page.locked + ids else page.locked - ids),
             page.command("setLocked", "refs" to page.layers.filter { it.id in ids }.map { it.ref }, "locked" to locked))
     }
-    fun insert(pages: List<Sheet>, at: Int = index + 1) {
+    fun insert(pages: List<Sheet>, at: Int = index + 1, focus: Int = at) {
         val next = book.pages.toMutableList().apply { addAll(at, pages) }
         val inserted = pages.single()
         change(book.withPages(next), PageRequest("insertPage", inserted.id,
             fields("relativeTo" to page.id, "side" to if (at == index) "before" else "after",
-                "template" to inserted.paper), "insert"), at)
+                "template" to inserted.paper), "insert"), focus)
     }
-    fun continuePage(from: Sheet, trigger: Option) {
-        if (trigger !in writing.options || tool == Tool.Hand || page !== from || page !== book.pages.last()) return
-        val next = Sheet.blank(from.paper, from.width, from.height, from.dark)
+    private fun continuation() = Sheet.blank(page.paper, page.width, page.height, page.dark)
+
+    fun finishStroke(samples: List<Sample>, brush: BrushStyle, formed: Layer?) {
+        val ink = Pen.draw(samples, brush, true).stroke(samples, brush)
+        // 先记加页，再记原页笔迹。撤销时先移除笔迹，保留已备好的空白页。
+        if (Option.Continue in writing.options && index == book.pages.lastIndex && page.pdfIndex == null &&
+            samples.any { it.point.y >= page.height * .6f }) {
+            insert(listOf(continuation()), focus = index)
+        }
+        add(ink)
+        if (formed != null) convert(ink, formed)
+    }
+
+    fun canPullPage(from: Sheet) = Option.Swipe in writing.options && tool != Tool.Hand &&
+        page === from && page === book.pages.last()
+
+    fun pullPage(from: Sheet) {
+        if (!canPullPage(from)) return
+        val next = continuation()
         val view = anchor
         insert(listOf(next))
-        if (view != null) {
-            val horizontal = layout.mode == ScrollMode.Horizontal && trigger == Option.Swipe
+        if (view != null && layout.mode != ScrollMode.Paged) {
+            val horizontal = layout.mode == ScrollMode.Horizontal
             val point = if (horizontal) Pt(0f, view.point.y) else Pt(view.point.x, 0f)
             val align = if (horizontal) Pt(.12f, view.align.y) else Pt(view.align.x, .12f)
             go(index, Anchor(next.id, point, view.zoom, align))

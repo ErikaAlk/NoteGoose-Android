@@ -298,7 +298,7 @@ internal fun QuickStyle(desk: Desk, ed: Editor) {
             for (option in listOf(Option.Return, Option.Pressure))
                 RowOption(option.title, option in w.options) { w.option(option, it) }
             if (Option.Pressure in w.options)
-                RangeControl("压感灵敏度", w.sensitivity, 0f, 100f, 1f, "%", preview = {}, update = w::sensitivity)
+                RangeControl("压感灵敏度", w.sensitivity, 0f, 100f, 10f, "%", preview = {}, update = w::sensitivity)
         } else ColorPicker(style.color, ed) {
             ed.configure(style.copy(color = it))
             desk.panel = null
