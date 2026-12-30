@@ -1,5 +1,7 @@
 # NoteGoose
 
+Android 移植项目的更新记录统一写入根目录的 [CHANGELOG.md](CHANGELOG.md)，按日期倒序排列。README 保留使用说明和更新记录链接。
+
 原版 Swift 工程、`Packages/` 与工具保留在仓库根目录，安卓端独立工程位于 `android/`。使用与构建方式见 [安卓指南](android/README.md)。两个平台共享文件规范、示例和原生手写代码。
 
 ## 安卓工程
